@@ -237,7 +237,7 @@ func applyFilter(f Name, data []byte, parm Dict, r Resolver, limit int64) ([]byt
 	case "RunLengthDecode", "RL":
 		return runLengthDecode(data)
 	case "CCITTFaxDecode", "CCF":
-		return ccittDecode(data, ccittParamsOf(parm, r))
+		return ccittDecodeLimit(data, ccittParamsOf(parm, r), limit)
 	case "Crypt":
 		return cryptFilter(data, parm, r)
 	}

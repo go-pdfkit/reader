@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("\xff\xff\xff\xff\xff\xff\xff\xff")
+int(-1)
+int(8)
+int(0)
+int64(3)

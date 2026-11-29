@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("\xff")
+int(0)
+int(1)
+int(268435456)
+int64(1048576)
