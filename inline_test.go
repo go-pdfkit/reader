@@ -2,8 +2,28 @@ package reader
 
 import (
 	"bytes"
+	"math"
 	"testing"
 )
+
+// A size that needs 33 bits is neither a length nor a negative one: on a 32-bit
+// build it was converted first and came out as a small or a negative number.
+func TestInlineImageEndRefusesALengthPast32Bits(t *testing.T) {
+	for _, l := range []int64{1<<32 + 4, 1<<31 + 4, math.MaxInt64} {
+		d := Dict{"CS": Name("Cs1"), "L": Integer(l)}
+		if end, err := inlineImageEnd([]byte("abcd EI"), 0, d); err != nil || end != 4 {
+			t.Errorf("/L %d: end = %d, %v; the scan for EI should find 4", l, end, err)
+		}
+	}
+	// A true /L is believed over the first EI the data spells.
+	if end, err := inlineImageEnd([]byte("ab EI cd EI"), 0, Dict{"CS": Name("Cs1"), "L": Integer(8)}); err != nil || end != 8 {
+		t.Errorf("/L 8: end = %d, %v", end, err)
+	}
+	d := Dict{"W": Integer(100000), "H": Integer(100000), "BPC": Integer(8), "CS": Name("RGB")}
+	if end, err := inlineImageEnd([]byte("abc EI"), 0, d); err != nil || end != 3 {
+		t.Errorf("a 30 GB image: end = %d, %v; the scan for EI should find 3", end, err)
+	}
+}
 
 func TestInlineImageEndByArithmetic(t *testing.T) {
 	// Three grey pixels at eight bits each: exactly three bytes, and the EI
@@ -147,6 +167,14 @@ func TestInlineSampleBytes(t *testing.T) {
 		{Dict{"W": Integer(0), "H": Integer(1), "CS": Name("G")}, 0, false},
 		{Dict{"W": Integer(1), "H": Integer(1), "BPC": Integer(99), "CS": Name("G")}, 0, false},
 		{Dict{"W": Integer(1), "H": Integer(1), "CS": Name("Cs1")}, 0, false},
+		// Sizes no 32-bit int holds, and ones no int64 holds the product of.
+		{Dict{"W": Integer(100000), "H": Integer(100000), "BPC": Integer(8), "CS": Name("RGB")}, 0, false},
+		{Dict{"W": Integer(1 << 40), "H": Integer(1 << 40), "CS": Name("G")}, 0, false},
+		{Dict{"W": Integer(1), "H": Integer(1 << 40), "CS": Name("G")}, 0, false},
+		// 2^61 times 3 components times 8 bits wraps an int64 to zero.
+		{Dict{"W": Integer(1 << 61), "H": Integer(1), "BPC": Integer(8), "CS": Name("RGB")}, 0, false},
+		{Dict{"W": Integer(math.MaxInt32), "H": Integer(1), "CS": Name("G")}, math.MaxInt32, true},
+		{Dict{"W": Integer(math.MaxInt32), "H": Integer(2), "CS": Name("G")}, 0, false},
 	}
 	for _, c := range cases {
 		n, ok := inlineSampleBytes(c.d)
