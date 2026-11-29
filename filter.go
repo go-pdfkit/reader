@@ -90,6 +90,22 @@ type Decoded struct {
 // bytes in [Decoded.Undecoded] instead, still in its encoding, because that is
 // what they are.
 func DecodeRecovering(d Dict, raw []byte, resolve Resolver) Decoded {
+	return DecodeRecoveringLimit(d, raw, resolve, maxDecodedSize)
+}
+
+// DecodeRecoveringLimit is [DecodeRecovering] with the caller's own ceiling on
+// what any one filter of the chain may produce. A caller that holds a budget
+// (a renderer that has already charged part of its memory) passes what is left,
+// so that a stream is refused while it inflates and not after it has been
+// materialised in full. A limit below 1 or above the package's own cap of 1 GiB
+// means that cap. A filter that would pass the limit fails like any other
+// filter that cannot be finished: Recovered is set, Cause says what was
+// exceeded, and Data holds the prefix inflated before it was stopped (Flate) or
+// nothing (the other filters, whose output is judged once it is made).
+func DecodeRecoveringLimit(d Dict, raw []byte, resolve Resolver, limit int64) Decoded {
+	if limit < 1 || limit > maxDecodedSize {
+		limit = maxDecodedSize
+	}
 	filters, parms, err := filterChain(d, resolve)
 	if err != nil {
 		return Decoded{Undecoded: raw, Recovered: true, Cause: err}
@@ -99,7 +115,10 @@ func DecodeRecovering(d Dict, raw []byte, resolve Resolver) Decoded {
 		if ImageFilter(f) {
 			return Decoded{Data: data, Image: f}
 		}
-		out, err := applyFilter(f, data, parms[i], resolve)
+		out, err := applyFilter(f, data, parms[i], resolve, limit)
+		if err == nil && int64(len(out)) > limit {
+			out, err = nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
+		}
 		if err != nil {
 			if len(out) == 0 {
 				return Decoded{Undecoded: data, Recovered: true, Cause: err, Filter: f}
@@ -196,10 +215,10 @@ func filterChain(d Dict, r Resolver) ([]Name, []Dict, error) {
 
 // applyFilter runs one filter. The abbreviated names are the ones inline
 // images use; regular streams may legally carry them too.
-func applyFilter(f Name, data []byte, parm Dict, r Resolver) ([]byte, error) {
+func applyFilter(f Name, data []byte, parm Dict, r Resolver, limit int64) ([]byte, error) {
 	switch f {
 	case "FlateDecode", "Fl":
-		out, err := flateDecode(data)
+		out, err := flateDecodeLimit(data, limit)
 		if err != nil {
 			return salvage(out, err, parm, r)
 		}
@@ -314,7 +333,10 @@ func intParm(parm Dict, key Name, def int, r Resolver) int {
 // stream in a damaged file. All four cases yield whatever bytes are there — but
 // a prefix comes back with the error that ended it, never dressed up as a whole
 // stream, so the caller can tell the difference.
-func flateDecode(data []byte) ([]byte, error) {
+func flateDecode(data []byte) ([]byte, error) { return flateDecodeLimit(data, maxDecodedSize) }
+
+// flateDecodeLimit is flateDecode refusing to inflate past limit bytes.
+func flateDecodeLimit(data []byte, limit int64) ([]byte, error) {
 	// Where the stream really starts is ambiguous, and the ambiguity has to be
 	// resolved by reading rather than by guessing.
 	//
@@ -348,9 +370,9 @@ func flateDecode(data []byte) ([]byte, error) {
 			if zerr != nil {
 				return false
 			}
-			out, err = readAllCapped(zr)
+			out, err = readAllCapped(zr, limit)
 		} else {
-			out, err = readAllCapped(flate.NewReader(bytes.NewReader(b)))
+			out, err = readAllCapped(flate.NewReader(bytes.NewReader(b)), limit)
 		}
 		if err == nil && len(out) > 0 {
 			best, bestErr, have = out, nil, true
@@ -380,15 +402,15 @@ func flateDecode(data []byte) ([]byte, error) {
 	return best, nil
 }
 
-// readAllCapped reads r, refusing to grow past maxDecodedSize.
-func readAllCapped(r io.Reader) ([]byte, error) {
+// readAllCapped reads r, refusing to grow past limit.
+func readAllCapped(r io.Reader, limit int64) ([]byte, error) {
 	var buf bytes.Buffer
-	n, err := io.Copy(&buf, io.LimitReader(r, maxDecodedSize+1))
+	n, err := io.Copy(&buf, io.LimitReader(r, limit+1))
 	if err != nil {
 		return buf.Bytes(), err
 	}
-	if n > maxDecodedSize {
-		return nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", maxDecodedSize)
+	if n > limit {
+		return nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
 	}
 	return buf.Bytes(), nil
 }
