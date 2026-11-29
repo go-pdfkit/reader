@@ -308,6 +308,18 @@ var maxCCITTColumns = 1 << 16
 // package produces and what a stream dictionary's /Width, /Height and
 // /BitsPerComponent describe.
 func ccittDecode(data []byte, p ccittParams) ([]byte, error) {
+	return ccittDecodeLimit(data, p, maxDecodedSize)
+}
+
+// ccittDecodeLimit is ccittDecode with the caller's ceiling, in BYTES of output,
+// the one [DecodeRecoveringLimit] hands every filter of the chain. maxCCITTPixels
+// counts pixels and the output is padded to a byte a row, so it cannot stand in
+// for a byte budget: one column by 2^28 rows is 2^28 pixels and 2^28 bytes.
+// The ceiling is applied BEFORE anything is allocated when /Rows is named
+// (rows*stride, compared by division so it cannot wrap on a 32-bit int), and a
+// row at a time while decoding when it is not. Same limit semantics as Flate:
+// a stream that would pass it is refused, not truncated.
+func ccittDecodeLimit(data []byte, p ccittParams, limit int64) ([]byte, error) {
 	if p.columns <= 0 {
 		return nil, fmt.Errorf("reader: /CCITTFaxDecode names %d columns", p.columns)
 	}
@@ -338,8 +350,14 @@ func ccittDecode(data []byte, p ccittParams) ([]byte, error) {
 		return nil, fmt.Errorf("reader: /CCITTFaxDecode names %d by %d pixels, "+
 			"past the limit of %d", p.columns, p.rows, maxCCITTPixels)
 	}
-	b := &ccittBits{data: data}
 	stride := (p.columns + 7) / 8
+	// /Rows absent is 0, which no limit of 0 or more can be below, so the
+	// unnamed case needs no guard of its own here; the loop's check covers it.
+	if int64(p.rows) > limit/int64(stride) {
+		return nil, fmt.Errorf("reader: /CCITTFaxDecode names %d rows of %d bytes, "+
+			"past the decoded-size limit of %d bytes", p.rows, stride, limit)
+	}
+	b := &ccittBits{data: data}
 	curr := make([]byte, p.columns)
 	prev := []byte(nil)
 	out := []byte(nil)
@@ -388,6 +406,10 @@ func ccittDecode(data []byte, p ccittParams) ([]byte, error) {
 			// returning early handed the caller one row where it had asked
 			// for four, with no error to say so.
 			break
+		}
+		if int64(len(out))+int64(stride) > limit {
+			return nil, fmt.Errorf("reader: /CCITTFaxDecode ran past the "+
+				"decoded-size limit of %d bytes", limit)
 		}
 		out = append(out, ccittPack(curr, stride, p.blackIs1)...)
 		if prev == nil {

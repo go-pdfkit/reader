@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("\x00\x00")
+int(-1)
+int(65536)
+int(4096)
+int64(1000)
