@@ -146,11 +146,12 @@ func inlineSampleBytes(d Dict) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	// W and H are the file's numbers. Past 2^31 each, their product does not fit
-	// an int64; and a result past 2^31 does not fit the int of a 32-bit build,
-	// where it came out negative and a slice was cut with it. Such an image is
-	// not one the arithmetic can settle.
-	if w > math.MaxInt32 || h > math.MaxInt32 {
+	// W and H are the file's numbers. A W past 2^31 times the components and the
+	// depth does not fit an int64 (H cannot overflow what follows: it divides);
+	// and a result past 2^31 does not fit the int of a 32-bit build, where it
+	// came out negative and a slice was cut with it. Such an image is not one
+	// the arithmetic can settle.
+	if w > math.MaxInt32 {
 		return 0, false
 	}
 	row := (w*int64(comps)*bpc + 7) / 8
