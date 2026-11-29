@@ -1,6 +1,9 @@
 package reader
 
-import "bytes"
+import (
+	"bytes"
+	"math"
+)
 
 // inlineImageEnd finds where an inline image's data stops — the one genuinely
 // ambiguous thing in a content stream, since the data is raw bytes that may
@@ -16,7 +19,9 @@ func inlineImageEnd(b []byte, start int, d Dict) (int, error) {
 	if n, ok := inlineImageDataLength(d); ok && start+n <= len(b) && eiFollows(b, start+n) {
 		return start + n, nil
 	}
-	if n, ok := ToInt(d.Get("L")); ok && n >= 0 && start+int(n) <= len(b) && eiFollows(b, start+int(n)) {
+	// Compared as int64: /L is the file's number, and converted to a 32-bit int
+	// first it can come out negative or small.
+	if n, ok := ToInt(d.Get("L")); ok && n >= 0 && n <= int64(len(b)-start) && eiFollows(b, start+int(n)) {
 		return start + int(n), nil
 	}
 	expanded := (&InlineImage{Dict: d}).Expanded()
@@ -141,7 +146,17 @@ func inlineSampleBytes(d Dict) (int, bool) {
 	if !ok {
 		return 0, false
 	}
+	// W and H are the file's numbers. Past 2^31 each, their product does not fit
+	// an int64; and a result past 2^31 does not fit the int of a 32-bit build,
+	// where it came out negative and a slice was cut with it. Such an image is
+	// not one the arithmetic can settle.
+	if w > math.MaxInt32 || h > math.MaxInt32 {
+		return 0, false
+	}
 	row := (w*int64(comps)*bpc + 7) / 8
+	if row > math.MaxInt32/h {
+		return 0, false
+	}
 	return int(row * h), true
 }
 
