@@ -202,8 +202,19 @@ func (s *ContentScanner) operand(t token) {
 		}
 		return
 	}
+	// Operands wait for an operator that may never come: a megabyte of "0 " is a
+	// million objects held for nothing. No operator takes more than a few
+	// operands, so the first maxOperands are kept and the rest are stepped over.
+	if len(s.pending) >= maxOperands {
+		s.note(fmt.Errorf("reader: more than %d operands wait for an operator", maxOperands))
+		return
+	}
 	s.pending = append(s.pending, o)
 }
+
+// maxOperands is how many operands one operation keeps. The longest operator in
+// the specification takes six. A variable so that a test can lower it.
+var maxOperands = 4096
 
 // emit finishes an operation and clears the operands waiting for it. opPos is
 // where the operator's own token began, which is the operation's start when no
@@ -309,25 +320,46 @@ func (d *Document) PageContent(i int) ([]byte, error) {
 // attached: [Decoded.Recovered] reports that at least one of the page's content
 // streams could not be decoded cleanly, and [Decoded.Cause] says why.
 func (d *Document) PageContentDecoded(i int) (Decoded, error) {
+	return d.PageContentDecodedLimit(i, maxDecodedSize)
+}
+
+// PageContentDecodedLimit is [Document.PageContentDecoded] with a ceiling on
+// the whole page: the decoded streams of its /Contents together never hold more
+// than limit bytes, and a stream that would pass what is left is cut short while
+// it inflates, with [Decoded.Recovered] set. A limit below 1 means the package's
+// own cap on a single stream.
+func (d *Document) PageContentDecodedLimit(i int, limit int64) (Decoded, error) {
 	page, err := d.Page(i)
 	if err != nil {
 		return Decoded{}, err
 	}
-	return d.contentOf(page)
+	if limit < 1 || limit > maxDecodedSize {
+		limit = maxDecodedSize
+	}
+	return d.contentOf(page, limit)
 }
 
-// contentOf decodes a page's /Contents, whether one stream or several.
-func (d *Document) contentOf(page Dict) (Decoded, error) {
+// contentOf decodes a page's /Contents, whether one stream or several, up to
+// limit bytes in all.
+func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 	o, err := d.Resolve(page.Get("Contents"))
 	if err != nil {
 		return Decoded{}, err
 	}
 	switch v := o.(type) {
 	case *Stream:
-		return d.decodedContent(v), nil
+		return d.decodedContent(v, limit), nil
 	case Array:
 		var out Decoded
 		for _, e := range v {
+			left := limit - int64(len(out.Data))
+			if left < 1 {
+				if !out.Recovered {
+					out.Recovered = true
+					out.Cause = fmt.Errorf("reader: the page's content exceeds %d bytes", limit)
+				}
+				break
+			}
 			eo, err := d.Resolve(e)
 			if err != nil {
 				return Decoded{}, err
@@ -336,7 +368,7 @@ func (d *Document) contentOf(page Dict) (Decoded, error) {
 			if !ok {
 				continue
 			}
-			part := d.decodedContent(s)
+			part := d.decodedContent(s, left)
 			if part.Recovered && !out.Recovered {
 				out.Recovered, out.Cause, out.Filter = true, part.Cause, part.Filter
 				out.Undecoded = part.Undecoded
@@ -357,8 +389,8 @@ func (d *Document) contentOf(page Dict) (Decoded, error) {
 // decodedContent decodes one content stream. An image filter has no business
 // being there, so the bytes it holds are not content: they are reported as
 // salvage, not handed over as if they could be tokenised.
-func (d *Document) decodedContent(s *Stream) Decoded {
-	dec := d.DecodeStreamRecovering(s)
+func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
+	dec := d.DecodeStreamRecoveringLimit(s, limit)
 	if dec.Image != "" {
 		return Decoded{
 			Undecoded: dec.Data,

@@ -288,11 +288,11 @@ func TestPageContentUndecodable(t *testing.T) {
 
 func TestContentOfPropagatesLookupFailures(t *testing.T) {
 	d := brokenDoc()
-	if _, err := d.contentOf(Dict{"Contents": Ref{5, 0}}); err == nil {
+	if _, err := d.contentOf(Dict{"Contents": Ref{5, 0}}, maxDecodedSize); err == nil {
 		t.Error("want an error")
 	}
 	d = brokenDoc()
-	if _, err := d.contentOf(Dict{"Contents": Array{Ref{5, 0}}}); err == nil {
+	if _, err := d.contentOf(Dict{"Contents": Array{Ref{5, 0}}}, maxDecodedSize); err == nil {
 		t.Error("want an error for an element that cannot be read")
 	}
 }

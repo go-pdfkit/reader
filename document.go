@@ -297,6 +297,13 @@ func (d *Document) DecodeStreamRecovering(s *Stream) Decoded {
 	return DecodeRecovering(s.Dict, s.Raw, d.Get)
 }
 
+// DecodeStreamRecoveringLimit is [Document.DecodeStreamRecovering] refusing to
+// produce more than limit bytes from any one filter; see
+// [DecodeRecoveringLimit].
+func (d *Document) DecodeStreamRecoveringLimit(s *Stream, limit int64) Decoded {
+	return DecodeRecoveringLimit(s.Dict, s.Raw, d.Get, limit)
+}
+
 // Catalog returns the document catalogue the trailer's /Root names.
 func (d *Document) Catalog() (Dict, error) {
 	if d.trailer == nil {
