@@ -76,6 +76,39 @@ func TestPageContentDecodedLimitIsOnThePage(t *testing.T) {
 	}
 }
 
+// A limit that means nothing (below 1) or more than the package allows is the
+// package's own cap, and a page that is not there is still an error.
+func TestLimitsOutOfRangeMeanTheCap(t *testing.T) {
+	raw := flateCompress([]byte("hello"))
+	d := Dict{"Filter": Name("FlateDecode")}
+	for _, limit := range []int64{0, -5, maxDecodedSize * 2} {
+		if got := DecodeRecoveringLimit(d, raw, nil, limit); got.Recovered || string(got.Data) != "hello" {
+			t.Errorf("limit %d: recovered=%v %q", limit, got.Recovered, got.Data)
+		}
+	}
+	b := newBuilder()
+	b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	b.obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 1 1] >>")
+	b.obj(3, "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] >>")
+	b.streamObj(4, "", []byte("q Q"))
+	b.streamObj(5, "", []byte("q Q"))
+	doc, err := Open(b.table("/Root 1 0 R"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doc.PageContentDecodedLimit(9, 0); err == nil {
+		t.Error("page 9 of a one-page file was found")
+	}
+	if dec, err := doc.PageContentDecodedLimit(1, 0); err != nil || dec.Recovered || string(dec.Data) != "q Q\nq Q" {
+		t.Errorf("limit 0: %v %+v", err, dec)
+	}
+	// The first stream fills the budget exactly, so the second has none left.
+	dec, err := doc.PageContentDecodedLimit(1, 3)
+	if err != nil || !dec.Recovered || dec.Cause == nil || string(dec.Data) != "q Q" {
+		t.Errorf("budget spent: %v %+v %q", err, dec.Cause, dec.Data)
+	}
+}
+
 // Operands wait for an operator, so a stream of numbers with none must not keep
 // them all.
 func TestOperandsAreCapped(t *testing.T) {
