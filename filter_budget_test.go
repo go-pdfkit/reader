@@ -156,3 +156,39 @@ func FuzzEveryFilterWithinTheLimit(f *testing.F) {
 		}
 	})
 }
+
+// The budget is exact: a result of precisely limit bytes passes and one byte
+// more is refused with no bytes, for every filter that checks in flight.
+func TestTheBudgetIsExactForEveryFilter(t *testing.T) {
+	zeros := make([]byte, 1000)
+	pngRow := Dict{"Predictor": Integer(12), "Columns": Integer(10)}
+	cases := []struct {
+		name string
+		size int64
+		run  func(limit int64) ([]byte, error)
+	}{
+		{"ASCIIHex", 3, func(l int64) ([]byte, error) { return asciiHexDecodeLimit([]byte("41 42 43"), l) }},
+		{"ASCII85 z", 8, func(l int64) ([]byte, error) { return ascii85DecodeLimit([]byte("zz"), l) }},
+		{"ASCII85 groups", 8, func(l int64) ([]byte, error) { return ascii85DecodeLimit([]byte("s8W-!s8W-!"), l) }},
+		{"RunLength repeat", 256, func(l int64) ([]byte, error) { return runLengthDecodeLimit([]byte{129, 'a', 129, 'b'}, l) }},
+		{"RunLength literal", 5, func(l int64) ([]byte, error) { return runLengthDecodeLimit([]byte{1, 'a', 'b', 2, 'c', 'd', 'e'}, l) }},
+		{"LZW", 1000, func(l int64) ([]byte, error) { return lzwDecodeLimit(lzwEncode(zeros, true), true, l) }},
+		{"predictor", 10, func(l int64) ([]byte, error) { return applyPredictorLimit(make([]byte, 11), pngRow, nil, l) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := c.run(c.size)
+			if err != nil || int64(len(out)) != c.size {
+				t.Fatalf("a result of exactly the limit: %d bytes, %v", len(out), err)
+			}
+			out, err = c.run(c.size - 1)
+			if err == nil || len(out) != 0 || !strings.Contains(err.Error(), "exceeds") {
+				t.Fatalf("one byte over the limit: %d bytes, %v", len(out), err)
+			}
+		})
+	}
+	// Nothing to undo is not a row to refuse.
+	if _, err := applyPredictorLimit(nil, pngRow, nil, 1); err != nil {
+		t.Fatalf("an empty stream under a tiny limit: %v", err)
+	}
+}
