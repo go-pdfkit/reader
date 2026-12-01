@@ -116,8 +116,11 @@ func DecodeRecoveringLimit(d Dict, raw []byte, resolve Resolver, limit int64) De
 			return Decoded{Data: data, Image: f}
 		}
 		out, err := applyFilter(f, data, parms[i], resolve, limit)
-		if err == nil && int64(len(out)) > limit {
-			out, err = nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
+		// Judged whether or not the filter also reported an error: a salvaged
+		// prefix whose predictor zero-fills its last row can pass the limit by
+		// up to one row beside the error that ended the stream (fuzz finding).
+		if int64(len(out)) > limit {
+			out, err = nil, errDecodedLimit(limit)
 		}
 		if err != nil {
 			if len(out) == 0 {
