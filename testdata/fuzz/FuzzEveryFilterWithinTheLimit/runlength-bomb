@@ -1,0 +1,4 @@
+go test fuzz v1
+string("aaaa")
+[]byte("\x81a\x81a\x81a\x81a\x81a\x81a\x81a\x81a\x81a\x81a\x81a\x81a")
+int64(300)

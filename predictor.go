@@ -19,6 +19,14 @@ var maxUnbackedRow = 1 << 20
 // filtered through. /Predictor 1, and an absent parameter dictionary, mean
 // there is nothing to undo.
 func applyPredictor(data []byte, parm Dict, r Resolver) ([]byte, error) {
+	return applyPredictorLimit(data, parm, r, maxDecodedSize)
+}
+
+// applyPredictorLimit is applyPredictor refusing a row longer than limit before
+// any buffer is made: a stream that holds data yields at least one whole row
+// (a damaged last row is zero-filled to its full length), so a row past the
+// budget is a result past the budget.
+func applyPredictorLimit(data []byte, parm Dict, r Resolver, limit int64) ([]byte, error) {
 	pred := intParm(parm, "Predictor", 1, r)
 	if pred <= 1 {
 		return data, nil
@@ -84,6 +92,9 @@ func applyPredictor(data []byte, parm Dict, r Resolver) ([]byte, error) {
 	rowLen, bpp, err := rowBytes(colors, bpc, columns)
 	if err != nil {
 		return nil, err
+	}
+	if rowLen > limit && len(data) > 0 {
+		return nil, errDecodedLimit(limit)
 	}
 	if rowLen > int64(maxUnbackedRow) && rowLen > int64(len(data)) {
 		return nil, fmt.Errorf("reader: predictor: /Colors %d /BitsPerComponent %d "+

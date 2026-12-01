@@ -18,6 +18,13 @@ const (
 // way to ask for it. Getting this wrong does not fail — it silently produces
 // plausible rubbish a few hundred bytes in.
 func lzwDecode(data []byte, early bool) ([]byte, error) {
+	return lzwDecodeLimit(data, early, maxDecodedSize)
+}
+
+// lzwDecodeLimit is lzwDecode refusing to expand past limit bytes. A code of 12
+// bits can name a 4095-byte string, so the ratio is about 2500:1 and the check
+// is made before each entry is appended, never after the buffer is built.
+func lzwDecodeLimit(data []byte, early bool, limit int64) ([]byte, error) {
 	var table [lzwMax][]byte
 	for i := 0; i < 256; i++ {
 		table[i] = []byte{byte(i)}
@@ -57,6 +64,9 @@ func lzwDecode(data []byte, early bool) ([]byte, error) {
 		default:
 			// What the stream did say is kept, with the reason it stopped.
 			return out, fmt.Errorf("reader: LZWDecode: code %d is not in the table", code)
+		}
+		if int64(len(out))+int64(len(entry)) > limit {
+			return nil, errDecodedLimit(limit)
 		}
 		out = append(out, entry...)
 

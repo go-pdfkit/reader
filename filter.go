@@ -116,8 +116,11 @@ func DecodeRecoveringLimit(d Dict, raw []byte, resolve Resolver, limit int64) De
 			return Decoded{Data: data, Image: f}
 		}
 		out, err := applyFilter(f, data, parms[i], resolve, limit)
-		if err == nil && int64(len(out)) > limit {
-			out, err = nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
+		// Judged whether or not the filter also reported an error: a salvaged
+		// prefix whose predictor zero-fills its last row can pass the limit by
+		// up to one row beside the error that ended the stream (fuzz finding).
+		if int64(len(out)) > limit {
+			out, err = nil, errDecodedLimit(limit)
 		}
 		if err != nil {
 			if len(out) == 0 {
@@ -220,22 +223,22 @@ func applyFilter(f Name, data []byte, parm Dict, r Resolver, limit int64) ([]byt
 	case "FlateDecode", "Fl":
 		out, err := flateDecodeLimit(data, limit)
 		if err != nil {
-			return salvage(out, err, parm, r)
+			return salvage(out, err, parm, r, limit)
 		}
-		return applyPredictor(out, parm, r)
+		return applyPredictorLimit(out, parm, r, limit)
 	case "LZWDecode", "LZW":
 		early := intParm(parm, "EarlyChange", 1, r)
-		out, err := lzwDecode(data, early != 0)
+		out, err := lzwDecodeLimit(data, early != 0, limit)
 		if err != nil {
-			return salvage(out, err, parm, r)
+			return salvage(out, err, parm, r, limit)
 		}
-		return applyPredictor(out, parm, r)
+		return applyPredictorLimit(out, parm, r, limit)
 	case "ASCIIHexDecode", "AHx":
-		return asciiHexDecode(data)
+		return asciiHexDecodeLimit(data, limit)
 	case "ASCII85Decode", "A85":
-		return ascii85Decode(data)
+		return ascii85DecodeLimit(data, limit)
 	case "RunLengthDecode", "RL":
-		return runLengthDecode(data)
+		return runLengthDecodeLimit(data, limit)
 	case "CCITTFaxDecode", "CCF":
 		return ccittDecodeLimit(data, ccittParamsOf(parm, r), limit)
 	case "Crypt":
@@ -302,11 +305,11 @@ func firstDecodeParms(d Dict) Dict {
 // still worth having, and the predictor still applies to it: the predictors a
 // PDF may name all undo one row at a time, so a buffer that stops in the middle
 // undoes up to where it stops.
-func salvage(out []byte, err error, parm Dict, r Resolver) ([]byte, error) {
+func salvage(out []byte, err error, parm Dict, r Resolver, limit int64) ([]byte, error) {
 	if len(out) == 0 {
 		return nil, err
 	}
-	if p, perr := applyPredictor(out, parm, r); perr == nil {
+	if p, perr := applyPredictorLimit(out, parm, r, limit); perr == nil {
 		return p, err
 	}
 	return out, err
@@ -334,6 +337,16 @@ func intParm(parm Dict, key Name, def int, r Resolver) int {
 // a prefix comes back with the error that ended it, never dressed up as a whole
 // stream, so the caller can tell the difference.
 func flateDecode(data []byte) ([]byte, error) { return flateDecodeLimit(data, maxDecodedSize) }
+
+// maxFlateStarts is how many split points of a leading white-space run
+// flateDecodeLimit tries for a bare deflate stream (see the loop there).
+const maxFlateStarts = 8
+
+// flateLowestStart is the first split point tried for a white-space run of ws
+// bytes: at most maxFlateStarts+1 points are ever tried, the last ones.
+func flateLowestStart(ws int) int {
+	return max(0, ws-maxFlateStarts)
+}
 
 // flateDecodeLimit is flateDecode refusing to inflate past limit bytes.
 func flateDecodeLimit(data []byte, limit int64) ([]byte, error) {
@@ -391,7 +404,14 @@ func flateDecodeLimit(data []byte, limit int64) ([]byte, error) {
 		return best, nil
 	}
 	// Bare deflate, from the far end of the white-space run back to the start.
-	for i := ws; i >= 0; i-- {
+	//
+	// ⛔ THE WINDOW IS BOUNDED. This loop was once every split point of a
+	// white-space run the FILE chose, each one a fresh inflate: a megabyte of
+	// NULs was a million attempts, quadratic and reached on Open. A real start is
+	// an EOL of at most two bytes before the data plus the white-space bytes the
+	// first stored block's own header can contain (a NUL, then LEN's two bytes),
+	// so the last maxFlateStarts split points are every one that can matter.
+	for i := ws; i >= flateLowestStart(ws); i-- {
 		if try(data[i:], false) {
 			return best, nil
 		}
@@ -406,11 +426,14 @@ func flateDecodeLimit(data []byte, limit int64) ([]byte, error) {
 func readAllCapped(r io.Reader, limit int64) ([]byte, error) {
 	var buf bytes.Buffer
 	n, err := io.Copy(&buf, io.LimitReader(r, limit+1))
+	// The budget is judged FIRST: a damaged stream that dies one byte past the
+	// limit would otherwise hand back the prefix it inflated, over budget,
+	// beside the error that ended it (found by FuzzEveryFilterWithinTheLimit).
+	if n > limit {
+		return nil, errDecodedLimit(limit)
+	}
 	if err != nil {
 		return buf.Bytes(), err
-	}
-	if n > limit {
-		return nil, fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
 	}
 	return buf.Bytes(), nil
 }
@@ -418,7 +441,14 @@ func readAllCapped(r io.Reader, limit int64) ([]byte, error) {
 // asciiHexDecode reads hexadecimal digits up to the '>' terminator, padding a
 // final odd digit with zero.
 func asciiHexDecode(data []byte) ([]byte, error) {
-	out := make([]byte, 0, len(data)/2)
+	return asciiHexDecodeLimit(data, maxDecodedSize)
+}
+
+// asciiHexDecodeLimit is asciiHexDecode refusing to produce more than limit
+// bytes. The output is at most half the input, but the input may itself be the
+// full budget of an earlier filter, so the check is made all the same.
+func asciiHexDecodeLimit(data []byte, limit int64) ([]byte, error) {
+	out := make([]byte, 0, min(int64(len(data))/2, limit))
 	hi := -1
 	for i := 0; i < len(data); i++ {
 		c := data[i]
@@ -436,6 +466,9 @@ func asciiHexDecode(data []byte) ([]byte, error) {
 			hi = v
 			continue
 		}
+		if int64(len(out))+1 > limit {
+			return nil, errDecodedLimit(limit)
+		}
 		out = append(out, byte(hi<<4|v))
 		hi = -1
 	}
@@ -447,10 +480,17 @@ func asciiHexDecode(data []byte) ([]byte, error) {
 
 // ascii85Decode reads base-85 groups up to the "~>" terminator.
 func ascii85Decode(data []byte) ([]byte, error) {
+	return ascii85DecodeLimit(data, maxDecodedSize)
+}
+
+// ascii85DecodeLimit is ascii85Decode refusing to expand past limit bytes. The
+// 'z' shorthand makes four bytes from one, so the output is not bounded by the
+// 4:5 ratio of ordinary groups.
+func ascii85DecodeLimit(data []byte, limit int64) ([]byte, error) {
 	if bytes.HasPrefix(data, []byte("<~")) {
 		data = data[2:]
 	}
-	out := make([]byte, 0, len(data)*4/5)
+	out := make([]byte, 0, min(int64(len(data))*4/5, limit))
 	var group [5]byte
 	n := 0
 	flush := func(n int) {
@@ -474,6 +514,9 @@ func ascii85Decode(data []byte) ([]byte, error) {
 			break
 		}
 		if c == 'z' && n == 0 {
+			if int64(len(out))+4 > limit {
+				return nil, errDecodedLimit(limit)
+			}
 			out = append(out, 0, 0, 0, 0)
 			continue
 		}
@@ -485,6 +528,9 @@ func ascii85Decode(data []byte) ([]byte, error) {
 		if n == 5 {
 			if err := checkA85(group); err != nil {
 				return out, err
+			}
+			if int64(len(out))+4 > limit {
+				return nil, errDecodedLimit(limit)
 			}
 			flush(5)
 			n = 0
@@ -515,6 +561,21 @@ func checkA85(g [5]byte) error {
 // below 128 introduces that many literal bytes plus one, above 128 repeats the
 // next byte, and 128 ends the data.
 func runLengthDecode(data []byte) ([]byte, error) {
+	return runLengthDecodeLimit(data, maxDecodedSize)
+}
+
+// errDecodedLimit is the one error every filter returns when its output would
+// pass the caller's decoded-size budget. It is raised IN FLIGHT, before the
+// bytes that would pass the budget are made, and never with a prefix: like
+// Flate, an over-budget stream yields nothing.
+func errDecodedLimit(limit int64) error {
+	return fmt.Errorf("reader: decoded stream exceeds %d bytes", limit)
+}
+
+// runLengthDecodeLimit is runLengthDecode refusing to expand past limit bytes.
+// One length byte and one data byte make 128 output bytes, so the ratio is 64:1
+// per input byte and a small file reaches the cap without a check in the loop.
+func runLengthDecodeLimit(data []byte, limit int64) ([]byte, error) {
 	out := []byte{}
 	for i := 0; i < len(data); {
 		n := int(data[i])
@@ -527,11 +588,17 @@ func runLengthDecode(data []byte) ([]byte, error) {
 			if end > len(data) {
 				return out, fmt.Errorf("reader: RunLengthDecode: truncated literal run")
 			}
+			if int64(len(out))+int64(n)+1 > limit {
+				return nil, errDecodedLimit(limit)
+			}
 			out = append(out, data[i:end]...)
 			i = end
 		default:
 			if i >= len(data) {
 				return out, fmt.Errorf("reader: RunLengthDecode: truncated repeat run")
+			}
+			if int64(len(out))+int64(257-n) > limit {
+				return nil, errDecodedLimit(limit)
 			}
 			out = append(out, bytes.Repeat(data[i:i+1], 257-n)...)
 			i++
