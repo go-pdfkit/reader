@@ -37,6 +37,7 @@ func lzwDecodeMeter(data []byte, early bool, m *meter) ([]byte, error) {
 	width := 9
 	bit := 0
 	var out, prev []byte
+	var held int64 // dictionary bytes charged since the last Clear
 
 	for {
 		if bit+width > len(data)*8 {
@@ -54,6 +55,11 @@ func lzwDecodeMeter(data []byte, early bool, m *meter) ([]byte, error) {
 		case lzwEOD:
 			return out, nil
 		case lzwClear:
+			// The dictionary is dropped, so its memory counts against the
+			// ceiling no more (the hook, which cannot take a charge back, keeps
+			// what it was told: the account is conservative).
+			m.release(held)
+			held = 0
 			next, width, prev = lzwFirst, 9, nil
 			continue
 		}
@@ -63,7 +69,9 @@ func lzwDecodeMeter(data []byte, early bool, m *meter) ([]byte, error) {
 		case code < next && table[code] != nil:
 			entry = table[code]
 		case code == next && prev != nil:
-			// The encoder may name the entry it is about to define.
+			// The encoder may name the entry it is about to define. This copy is
+			// the string the dictionary entry stored below is made of, and is
+			// not charged twice; it is at most 4096 bytes and dies next turn.
 			entry = append(append([]byte{}, prev...), prev[0])
 		default:
 			// What the stream did say is kept, with the reason it stopped.
@@ -75,6 +83,13 @@ func lzwDecodeMeter(data []byte, early bool, m *meter) ([]byte, error) {
 		out = append(out, entry...)
 
 		if prev != nil && next < lzwMax {
+			// Each dictionary entry is a copy of up to 4095 bytes: charged before
+			// it is made, so a dictionary of 4096 long entries (16 MiB) cannot be
+			// built under a budget smaller than that.
+			if err := m.scratch(int64(len(prev)) + 1); err != nil {
+				return nil, err
+			}
+			held += int64(len(prev)) + 1
 			table[next] = append(append([]byte{}, prev...), entry[0])
 			next++
 		}

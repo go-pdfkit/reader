@@ -124,14 +124,21 @@ type ContentScanner struct {
 	// at is where the operands waiting for an operator began, so that an
 	// operation can say which bytes of the stream it is. -1 means none are
 	// waiting and the operator's own position is the start.
-	at  int
-	err error
+	at     int
+	err    error
+	budget DecodeBudget
 }
 
 // NewContentScanner reads operations from a decoded content stream.
 func NewContentScanner(data []byte) *ContentScanner {
 	return &ContentScanner{lex: lexer{buf: data}, at: -1}
 }
+
+// SetDecodeBudget sets the budget under which the scanner decodes inline images
+// while it looks for where they end (see [DecodeBudget]). The trial decodes of
+// all the candidate EI keywords of one image share the budget's Limit, and each
+// is charged to its hook. [Document.PageOperations] installs the document's.
+func (s *ContentScanner) SetDecodeBudget(b DecodeBudget) { s.budget = b }
 
 // Err reports the first malformed token the scan stepped over, if any.
 func (s *ContentScanner) Err() error { return s.err }
@@ -273,7 +280,7 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 		s.lex.pos++
 	}
 	start := s.lex.pos
-	end, err := inlineImageEnd(s.lex.buf, start, d)
+	end, err := inlineImageEndBudget(s.lex.buf, start, d, s.budget)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +299,14 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 // Operations tokenises a whole content stream. The error it returns describes
 // what did not parse; the operations it returns are still worth having.
 func Operations(data []byte) ([]Operation, error) {
+	return OperationsBudget(data, DecodeBudget{})
+}
+
+// OperationsBudget is [Operations] with the decoding of inline images charged to
+// b.
+func OperationsBudget(data []byte, b DecodeBudget) ([]Operation, error) {
 	s := NewContentScanner(data)
+	s.budget = b
 	var out []Operation
 	for {
 		op, ok := s.Next()
@@ -408,6 +422,6 @@ func (d *Document) PageOperations(i int) ([]Operation, error) {
 	if err != nil {
 		return nil, err
 	}
-	ops, _ := Operations(data)
+	ops, _ := OperationsBudget(data, d.budget)
 	return ops, nil
 }

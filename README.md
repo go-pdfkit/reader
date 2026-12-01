@@ -1508,8 +1508,20 @@ doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudg
 - Every refusal wraps `ErrOverBudget` (`errors.Is`), so "over budget" is
   distinguishable from "damaged".
 - A `/Filter` chain longer than 8 is refused: real files use one to three.
-- Prefer the `Document` methods to the free `Decode*` functions, which cannot
-  see the document's budget and use the default.
+- The free `Decode`, `DecodeStream`, `DecodeRecovering`, `DecodeStreamRecovering`
+  and `DecodeRecoveringLimit` are **deprecated**: they cannot see the document's
+  budget (a `Resolver` is a func) and use the default with no hook. Use the
+  `Document` methods, or `DecodeBudgeted` / `DecodeRecoveringBudget` with the
+  budget named.
+- Working memory is charged too, through the same hook, before it is allocated:
+  the LZW dictionary and the predictor's two rows, bounded by twice the limit.
+  The hook, which cannot take a charge back, keeps what it was told when an LZW
+  `Clear` drops the dictionary, so the account is conservative.
+- Inline images: `Document.PageOperations` decodes them under the document's
+  budget while it looks for where each one ends. Every candidate `EI` is a trial
+  decode; the trials of one image share ONE ceiling and each is charged to the
+  hook, so a stream of many `EI`s cannot decode a bomb once per candidate. For a
+  bare scanner, `ContentScanner.SetDecodeBudget` or `OperationsBudget`.
 
 ## Install
 

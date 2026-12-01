@@ -63,7 +63,8 @@ func (b DecodeBudget) limit() int64 {
 type meter struct {
 	limit  int64
 	charge func(int64) error
-	out    int64
+	out    int64 // bytes of output produced
+	aux    int64 // bytes of working memory held
 }
 
 func newMeter(b DecodeBudget) *meter {
@@ -74,22 +75,46 @@ func newMeter(b DecodeBudget) *meter {
 func limitMeter(limit int64) *meter { return &meter{limit: limit} }
 
 // reset starts counting a new filter's output.
-func (m *meter) reset() { m.out = 0 }
+func (m *meter) reset() { m.out, m.aux = 0, 0 }
 
 // room is how many more bytes this filter may produce.
 func (m *meter) room() int64 { return m.limit - m.out }
 
 // grow accounts for n more bytes of output, before they are made.
 func (m *meter) grow(n int64) error {
-	if n < 0 || m.out+n > m.limit {
+	if err := m.take(n, m.out+n > m.limit); err != nil {
+		return err
+	}
+	m.out += n
+	return nil
+}
+
+// scratch accounts for n bytes a filter holds while it works (the LZW
+// dictionary, the predictor's two rows) before they are allocated. They go
+// through the same hook as the output, so a filter cannot hide memory in its
+// working set, and are bounded by twice the ceiling: a dictionary or a pair of
+// rows is about as large as what it helps to produce, so a result of exactly
+// the limit stays possible, while working memory can never run away from it.
+func (m *meter) scratch(n int64) error {
+	if err := m.take(n, m.aux+n > 2*m.limit); err != nil {
+		return err
+	}
+	m.aux += n
+	return nil
+}
+
+// release stops counting n bytes of working memory that were dropped.
+func (m *meter) release(n int64) { m.aux -= n }
+
+func (m *meter) take(n int64, over bool) error {
+	if n < 0 || over {
 		return errDecodedLimit(m.limit)
 	}
-	if m.charge != nil {
+	if m.charge != nil && n > 0 {
 		if err := m.charge(n); err != nil {
 			return fmt.Errorf("%w: %w", ErrOverBudget, err)
 		}
 	}
-	m.out += n
 	return nil
 }
 

@@ -91,6 +91,12 @@ type Decoded struct {
 // inflate, in [Decoded.Data]. A filter that produced nothing at all leaves the
 // bytes in [Decoded.Undecoded] instead, still in its encoding, because that is
 // what they are.
+//
+// Deprecated: DecodeRecovering cannot see a document's [DecodeBudget] (a
+// [Resolver] is a func), so it decodes under [DefaultDecodeLimit] with no charge
+// hook: a silent bypass of whatever the caller's page account says. Use
+// [Document.DecodeStreamRecovering], or [DecodeRecoveringBudget] with the budget
+// named explicitly.
 func DecodeRecovering(d Dict, raw []byte, resolve Resolver) Decoded {
 	return DecodeRecoveringLimit(d, raw, resolve, maxDecodedSize)
 }
@@ -104,6 +110,8 @@ func DecodeRecovering(d Dict, raw []byte, resolve Resolver) Decoded {
 // filter that cannot be finished: Recovered is set, Cause says what was
 // exceeded, and Data holds the prefix inflated before it was stopped (Flate) or
 // nothing (the other filters, whose output is judged once it is made).
+//
+// Deprecated: a bare limit carries no charge hook. Use [DecodeRecoveringBudget].
 func DecodeRecoveringLimit(d Dict, raw []byte, resolve Resolver, limit int64) Decoded {
 	if limit < 1 || limit > maxDecodedSize {
 		limit = maxDecodedSize
@@ -153,8 +161,17 @@ func DecodeRecoveringBudget(d Dict, raw []byte, resolve Resolver, b DecodeBudget
 // Decode is the strict reading: a chain that cannot be run to the end is an
 // error and yields no bytes. [DecodeRecovering] is the lenient one, and says
 // which of the two it gave you.
+//
+// Deprecated: Decode cannot see a document's [DecodeBudget]; it decodes under
+// [DefaultDecodeLimit] with no charge hook. Use [Document.DecodeStream] or
+// [DecodeBudgeted].
 func Decode(d Dict, raw []byte, resolve Resolver) ([]byte, Name, error) {
-	r := DecodeRecovering(d, raw, resolve)
+	return DecodeBudgeted(d, raw, resolve, DecodeBudget{})
+}
+
+// DecodeBudgeted is [Decode] under an explicit [DecodeBudget].
+func DecodeBudgeted(d Dict, raw []byte, resolve Resolver, b DecodeBudget) ([]byte, Name, error) {
+	r := DecodeRecoveringBudget(d, raw, resolve, b)
 	if r.Recovered {
 		return nil, "", r.Cause
 	}
@@ -162,13 +179,17 @@ func Decode(d Dict, raw []byte, resolve Resolver) ([]byte, Name, error) {
 }
 
 // DecodeStream is Decode for a parsed stream.
+//
+// Deprecated: see [Decode]. Use [Document.DecodeStream].
 func DecodeStream(s *Stream, resolve Resolver) ([]byte, Name, error) {
-	return Decode(s.Dict, s.Raw, resolve)
+	return DecodeBudgeted(s.Dict, s.Raw, resolve, DecodeBudget{})
 }
 
 // DecodeStreamRecovering is DecodeRecovering for a parsed stream.
+//
+// Deprecated: see [DecodeRecovering]. Use [Document.DecodeStreamRecovering].
 func DecodeStreamRecovering(s *Stream, resolve Resolver) Decoded {
-	return DecodeRecovering(s.Dict, s.Raw, resolve)
+	return DecodeRecoveringBudget(s.Dict, s.Raw, resolve, DecodeBudget{})
 }
 
 // filterChain reads /Filter and /DecodeParms, each of which may be a single
