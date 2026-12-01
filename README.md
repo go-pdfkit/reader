@@ -372,7 +372,8 @@ bound taken from qpdf alone would have refused every Ghostscript file.
 
 ⛔⛔ **The upper bound is checked only where it costs nothing: an unfiltered
 hint stream.** `/S` indexes the *decoded* data, so bounding it in general means
-decoding an attacker's bytes in the cheap path — the expansion cap is 1 GiB,
+decoding an attacker's bytes in the cheap path — the expansion cap was 1 GiB
+(64 MiB by default since v0.23.0, see "Decode budget" below),
 three orders of magnitude past anything a hint stream needs, so the real bound
 wants a size limit derived from `/N` and the object count. That is F.4 work,
 tracked in #40.
@@ -1485,6 +1486,30 @@ PDF has tens of signatures, not thousands, and each verification copies and
 hashes every signed byte, so without a bound N signatures in a file of size S
 cost N×S. The CMS is parsed before the file is copied, so a signature that
 cannot be read costs nothing.
+
+## Decode budget
+
+Since v0.23.0 a document carries a decode budget, and every decode made through
+it (`Document.DecodeStream`, the page-content accessors, cross-reference and
+object streams, every filter) is held to it:
+
+```go
+doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudget{
+    Limit:  16 << 20, // most any one filter of a chain may produce
+    Charge: func(n int64) error { return account.Take(n) }, // called IN FLIGHT
+}))
+```
+
+- With no budget the default is `DefaultDecodeLimit`, **64 MiB** (it was 1 GiB):
+  one 8192 x 8192 eight-bit image, far more than any content stream, font
+  program or CMap, small enough that a forgotten limit stays bounded. This is a
+  breaking change, made in a MINOR release below v1.
+- `Charge` is called before each growth of a filter's output, and may refuse.
+- Every refusal wraps `ErrOverBudget` (`errors.Is`), so "over budget" is
+  distinguishable from "damaged".
+- A `/Filter` chain longer than 8 is refused: real files use one to three.
+- Prefer the `Document` methods to the free `Decode*` functions, which cannot
+  see the document's budget and use the default.
 
 ## Install
 

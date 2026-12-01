@@ -320,6 +320,10 @@ func ccittDecode(data []byte, p ccittParams) ([]byte, error) {
 // row at a time while decoding when it is not. Same limit semantics as Flate:
 // a stream that would pass it is refused, not truncated.
 func ccittDecodeLimit(data []byte, p ccittParams, limit int64) ([]byte, error) {
+	return ccittDecodeMeter(data, p, limitMeter(limit))
+}
+
+func ccittDecodeMeter(data []byte, p ccittParams, m *meter) ([]byte, error) {
 	if p.columns <= 0 {
 		return nil, fmt.Errorf("reader: /CCITTFaxDecode names %d columns", p.columns)
 	}
@@ -353,9 +357,8 @@ func ccittDecodeLimit(data []byte, p ccittParams, limit int64) ([]byte, error) {
 	stride := (p.columns + 7) / 8
 	// /Rows absent is 0, which no limit of 0 or more can be below, so the
 	// unnamed case needs no guard of its own here; the loop's check covers it.
-	if int64(p.rows) > limit/int64(stride) {
-		return nil, fmt.Errorf("reader: /CCITTFaxDecode names %d rows of %d bytes, "+
-			"past the decoded-size limit of %d bytes", p.rows, stride, limit)
+	if int64(p.rows) > m.limit/int64(stride) {
+		return nil, errDecodedLimit(m.limit)
 	}
 	b := &ccittBits{data: data}
 	curr := make([]byte, p.columns)
@@ -407,9 +410,8 @@ func ccittDecodeLimit(data []byte, p ccittParams, limit int64) ([]byte, error) {
 			// for four, with no error to say so.
 			break
 		}
-		if int64(len(out))+int64(stride) > limit {
-			return nil, fmt.Errorf("reader: /CCITTFaxDecode ran past the "+
-				"decoded-size limit of %d bytes", limit)
+		if err := m.grow(int64(stride)); err != nil {
+			return nil, err
 		}
 		out = append(out, ccittPack(curr, stride, p.blackIs1)...)
 		if prev == nil {
@@ -428,6 +430,9 @@ func ccittDecodeLimit(data []byte, p ccittParams, limit int64) ([]byte, error) {
 			}
 		}
 		for len(out) < p.rows*stride {
+			if err := m.grow(int64(stride)); err != nil {
+				return nil, err
+			}
 			out = append(out, white...)
 		}
 	}

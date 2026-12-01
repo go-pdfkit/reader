@@ -27,6 +27,7 @@ type Document struct {
 	encryptNum   int
 	encryptKnown bool
 	repaired     bool
+	budget       DecodeBudget
 }
 
 // Open parses the cross-reference information of a PDF file held in memory,
@@ -39,6 +40,11 @@ func Open(b []byte) (*Document, error) { return OpenWithPassword(b, "") }
 // OpenWithPassword is Open with a password to try. The password is tried both
 // as the user password and as the owner password, the empty one as well.
 func OpenWithPassword(b []byte, password string) (*Document, error) {
+	return openDoc(b, openConfig{password: password})
+}
+
+func openDoc(b []byte, c openConfig) (*Document, error) {
+	password := c.password
 	d := &Document{
 		buf:      b,
 		xref:     map[int]xrefEntry{},
@@ -46,6 +52,7 @@ func OpenWithPassword(b []byte, password string) (*Document, error) {
 		loading:  map[int]bool{},
 		objStms:  map[int]map[int]Object{},
 		password: password,
+		budget:   c.budget,
 	}
 	err := d.loadXref()
 	if err == nil {
@@ -288,20 +295,28 @@ func intOr(o Object, def int64) int64 {
 // parameters against this document. A chain that cannot be run to the end is
 // an error; [Document.DecodeStreamRecovering] salvages instead.
 func (d *Document) DecodeStream(s *Stream) ([]byte, Name, error) {
-	return Decode(s.Dict, s.Raw, d.Get)
+	r := DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
+	if r.Recovered {
+		return nil, "", r.Cause
+	}
+	return r.Data, r.Image, nil
 }
 
 // DecodeStreamRecovering applies a stream's filter chain, salvaging what it can
 // from a chain that cannot be run to the end and saying that it did so.
 func (d *Document) DecodeStreamRecovering(s *Stream) Decoded {
-	return DecodeRecovering(s.Dict, s.Raw, d.Get)
+	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
 }
 
 // DecodeStreamRecoveringLimit is [Document.DecodeStreamRecovering] refusing to
 // produce more than limit bytes from any one filter; see
 // [DecodeRecoveringLimit].
 func (d *Document) DecodeStreamRecoveringLimit(s *Stream, limit int64) Decoded {
-	return DecodeRecoveringLimit(s.Dict, s.Raw, d.Get, limit)
+	b := d.budget
+	if limit >= 1 && limit < b.limit() {
+		b.Limit = limit
+	}
+	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, b)
 }
 
 // Catalog returns the document catalogue the trailer's /Root names.

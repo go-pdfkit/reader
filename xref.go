@@ -201,10 +201,11 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 // readXrefStream reads the /Type /XRef stream form. Its own data is never
 // encrypted, so it is decoded without the document's decryptor.
 func (d *Document) readXrefStream(s *Stream) (Dict, error) {
-	data, img, err := Decode(s.Dict, s.Raw, nil)
-	if err != nil {
-		return nil, err
+	dec := DecodeRecoveringBudget(s.Dict, s.Raw, nil, d.budget)
+	if dec.Recovered {
+		return nil, dec.Cause
 	}
+	data, img := dec.Data, dec.Image
 	if img != "" {
 		return nil, fmt.Errorf("reader: the cross-reference stream is filtered as an image")
 	}

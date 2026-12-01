@@ -25,6 +25,10 @@ func lzwDecode(data []byte, early bool) ([]byte, error) {
 // bits can name a 4095-byte string, so the ratio is about 2500:1 and the check
 // is made before each entry is appended, never after the buffer is built.
 func lzwDecodeLimit(data []byte, early bool, limit int64) ([]byte, error) {
+	return lzwDecodeMeter(data, early, limitMeter(limit))
+}
+
+func lzwDecodeMeter(data []byte, early bool, m *meter) ([]byte, error) {
 	var table [lzwMax][]byte
 	for i := 0; i < 256; i++ {
 		table[i] = []byte{byte(i)}
@@ -65,8 +69,8 @@ func lzwDecodeLimit(data []byte, early bool, limit int64) ([]byte, error) {
 			// What the stream did say is kept, with the reason it stopped.
 			return out, fmt.Errorf("reader: LZWDecode: code %d is not in the table", code)
 		}
-		if int64(len(out))+int64(len(entry)) > limit {
-			return nil, errDecodedLimit(limit)
+		if err := m.grow(int64(len(entry))); err != nil {
+			return nil, err
 		}
 		out = append(out, entry...)
 
