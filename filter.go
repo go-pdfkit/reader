@@ -423,11 +423,14 @@ func flateDecodeLimit(data []byte, limit int64) ([]byte, error) {
 func readAllCapped(r io.Reader, limit int64) ([]byte, error) {
 	var buf bytes.Buffer
 	n, err := io.Copy(&buf, io.LimitReader(r, limit+1))
-	if err != nil {
-		return buf.Bytes(), err
-	}
+	// The budget is judged FIRST: a damaged stream that dies one byte past the
+	// limit would otherwise hand back the prefix it inflated, over budget,
+	// beside the error that ended it (found by FuzzEveryFilterWithinTheLimit).
 	if n > limit {
 		return nil, errDecodedLimit(limit)
+	}
+	if err != nil {
+		return buf.Bytes(), err
 	}
 	return buf.Bytes(), nil
 }
