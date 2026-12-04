@@ -59,6 +59,13 @@ func inlineImageEndBudget(b []byte, start int, d Dict, bud DecodeBudget) (int, e
 			if end < 0 {
 				break
 			}
+			// The trial reads end-start input bytes whatever it produces: an empty
+			// trial is not free, and K candidates over W bytes cost K*W. The input
+			// is charged, so the search is bounded by the budget, not by the
+			// square of the content.
+			if err := trial.Charge(int64(end - start)); err != nil {
+				return 0, err
+			}
 			ok, err := inlineDataDecodesBudget(expanded, b[start:end], want, haveWant, trial)
 			if err != nil {
 				return 0, err

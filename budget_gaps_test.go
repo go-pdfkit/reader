@@ -63,11 +63,13 @@ func TestScannerTakesItsBudgetFromSetDecodeBudget(t *testing.T) {
 // A well-formed inline image is still found, and its trial decode is charged.
 func TestInlineImageStillFoundUnderABudget(t *testing.T) {
 	h := &hook{}
-	data := append([]byte("BI /W 2 /H 1 /BPC 8 /CS /G /F /Fl ID "), flateOf(t, []byte{1, 2})...)
+	packed := flateOf(t, []byte{1, 2})
+	data := append([]byte("BI /W 2 /H 1 /BPC 8 /CS /G /F /Fl ID "), packed...)
 	data = append(data, []byte(" EI Q")...)
 	ops, err := OperationsBudget(data, DecodeBudget{Limit: 1 << 16, Charge: h.charge})
-	if err != nil || len(ops) != 2 || h.total != 2 {
-		t.Fatalf("ops %d, err %v, charged %d", len(ops), err, h.total)
+	// The two samples, plus the input the trial read.
+	if want := int64(2 + len(packed)); err != nil || len(ops) != 2 || h.total != want {
+		t.Fatalf("ops %d, err %v, charged %d, want %d", len(ops), err, h.total, want)
 	}
 }
 
