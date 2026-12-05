@@ -120,6 +120,12 @@ func parseObjectWith(b []byte, m *parseMeter) (Object, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	// A lookahead (the "N G R" of a reference) steps over a refusal as it would
+	// over a token that is not there; the account remembers it, and a parse
+	// that ran on an account that refused is not a success.
+	if m.refused != nil {
+		return nil, 0, m.refused
+	}
 	return o, p.lex.pos, nil
 }
 
@@ -160,6 +166,12 @@ func parseIndirectWith(b []byte, resolve Resolver, m *parseMeter) (Ref, Object, 
 		return ref, nil, 0, err
 	}
 	p.accept("endobj")
+	// accept, maybeStream's keyword probe and the reference lookahead all step
+	// over a refusal as over a token that is not there; the account remembers
+	// it, and an object read on an account that refused is not a success.
+	if m.refused != nil {
+		return ref, nil, 0, m.refused
+	}
 	return ref, obj, p.lex.pos, nil
 }
 
