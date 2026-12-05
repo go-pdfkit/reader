@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 )
 
@@ -10,7 +11,86 @@ import (
 type parser struct {
 	lex     lexer
 	resolve Resolver
+	depth   int // arrays and dictionaries currently open
+	m       *parseMeter
 }
+
+// Upper estimates, in bytes, of what the parser retains for each kind of
+// object. They are deliberately above the measured figures (an interface
+// word, its boxed value, a slice's doubling slack, a map bucket) so that a
+// charge is never less than what is held.
+const (
+	costScalar    = 32 // an object in an interface, boxed
+	costSlot      = 32 // an array element's slot, with append's slack
+	costArrayBase = 48
+	costDictBase  = 64
+	costDictEntry = 96 // a map entry, before the key's own bytes
+
+	parseChargeChunk = 64 << 10
+)
+
+// A parseMeter bounds and accounts for what one run of parsing retains. The
+// parser charges BEFORE it builds each node, so a hostile stream is refused
+// while it is being read, not after the graph exists. Nil means unmetered,
+// which is only used for input the file's own size already bounds.
+type parseMeter struct {
+	left    int64
+	charge  func(int64) error
+	pending int64
+}
+
+// errParsedOverBudget is one value, not one per refusal: a scanner that steps
+// over a refused operand and meets a million more would otherwise allocate an
+// error for each.
+var errParsedOverBudget = fmt.Errorf("reader: parsed objects exceed their budget: %w", ErrOverBudget)
+
+func newParseMeter(limit int64, charge func(int64) error) *parseMeter {
+	return &parseMeter{left: limit, charge: charge}
+}
+
+// spend accounts for n bytes about to be retained. The hook is called in
+// chunks, so a refusal can overshoot by at most one chunk of nodes.
+func (m *parseMeter) spend(n int64) error {
+	// A refused charge leaves the meter as it was: what was refused is not
+	// retained, and a caller that wrongly goes on is judged by the next node
+	// on its own cost, not by a meter already poisoned.
+	m.left -= n
+	if m.left < 0 {
+		m.left += n
+		return errParsedOverBudget
+	}
+	m.pending += n
+	if m.pending >= parseChargeChunk {
+		return m.flush()
+	}
+	return nil
+}
+
+// flush hands what has not been charged yet to the hook.
+func (m *parseMeter) flush() error {
+	n := m.pending
+	m.pending = 0
+	if m.charge != nil && n > 0 {
+		if err := m.charge(n); err != nil {
+			return fmt.Errorf("%w: %w", ErrOverBudget, err)
+		}
+	}
+	return nil
+}
+
+func (p *parser) spend(n int64) error {
+	if p.m == nil {
+		return nil
+	}
+	return p.m.spend(n)
+}
+
+// maxParseDepth bounds how deeply arrays and dictionaries may nest. The
+// parser recurses once per level, and a Go stack overflow is a fatal error no
+// recover can catch, so the bound lives in the parser itself and every entry
+// point (ParseObject, object streams, xref, the content scanner) inherits it.
+// Real files nest a handful of levels; the ISO 32000-1 Annex C limit is 32.
+const maxParseDepth = 256
 
 // ParseObject parses a single direct object from the start of b and reports how
 // many bytes it consumed.
@@ -188,25 +268,54 @@ func (p *parser) parseFrom(t token) (Object, error) {
 	case tokEOF:
 		return nil, &SyntaxError{t.pos, "unexpected end of input"}
 	case tokInteger:
+		if err := p.spend(costScalar); err != nil {
+			return nil, err
+		}
 		return p.maybeRef(t)
 	case tokReal:
+		if err := p.spend(costScalar); err != nil {
+			return nil, err
+		}
 		return Real(t.f), nil
 	case tokString:
+		if err := p.spend(costScalar + int64(len(t.text))); err != nil {
+			return nil, err
+		}
 		return String(t.text), nil
 	case tokName:
+		if err := p.spend(costScalar + int64(len(t.text))); err != nil {
+			return nil, err
+		}
 		return Name(t.text), nil
-	case tokArrayOpen:
-		return p.parseArray()
-	case tokDictOpen:
-		return p.parseDict()
+	case tokArrayOpen, tokDictOpen:
+		if p.depth >= maxParseDepth {
+			return nil, &SyntaxError{t.pos, "objects nested too deeply"}
+		}
+		base := int64(costArrayBase)
+		if t.kind == tokDictOpen {
+			base = costDictBase
+		}
+		if err := p.spend(base); err != nil {
+			return nil, err
+		}
+		p.depth++
+		var o Object
+		var err error
+		if t.kind == tokArrayOpen {
+			o, err = p.parseArray()
+		} else {
+			o, err = p.parseDict()
+		}
+		p.depth--
+		return o, err
 	case tokKeyword:
 		switch string(t.text) {
 		case "true":
-			return Bool(true), nil
+			return Bool(true), p.spend(costScalar)
 		case "false":
-			return Bool(false), nil
+			return Bool(false), p.spend(costScalar)
 		case "null":
-			return Null{}, nil
+			return Null{}, p.spend(costScalar)
 		}
 		return nil, &SyntaxError{t.pos, "unexpected keyword " + strconv.Quote(string(t.text))}
 	}
@@ -242,6 +351,9 @@ func (p *parser) parseArray() (Object, error) {
 		case tokEOF:
 			return nil, &SyntaxError{t.pos, "unterminated array"}
 		}
+		if err := p.spend(costSlot); err != nil {
+			return nil, err
+		}
 		o, err := p.parseFrom(t)
 		if err != nil {
 			return nil, err
@@ -266,6 +378,9 @@ func (p *parser) parseDict() (Object, error) {
 		case tokName:
 		default:
 			return nil, &SyntaxError{t.pos, "dictionary key is a " + t.kind.describe() + ", not a name"}
+		}
+		if err := p.spend(costDictEntry + int64(len(t.text))); err != nil {
+			return nil, err
 		}
 		v, err := p.parseObject()
 		if err != nil {

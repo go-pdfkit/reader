@@ -2,8 +2,15 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"sort"
 )
+
+// objStmParseFactor is how many times the decoded ceiling the objects parsed
+// from one object stream may retain. A typical page dictionary costs about 15
+// times its text; the smallest tokens ("1 ") about 30 times.
+const objStmParseFactor = 16
 
 // maxPageTreeNodes bounds a page tree walk. /Count is a claim, not a fact, and
 // /Kids can be made to point back at an ancestor.
@@ -28,6 +35,7 @@ type Document struct {
 	encryptKnown bool
 	repaired     bool
 	budget       DecodeBudget
+	parsed       *parseMeter // what every object stream of this document may build, together
 }
 
 // Open parses the cross-reference information of a PDF file held in memory,
@@ -270,15 +278,59 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		}
 		pairs = append(pairs, pair{int(t1.i), first + int(t2.i)})
 	}
-	for _, p := range pairs {
-		if p.off < 0 || p.off > len(data) {
+	// ⛔⛔ EACH BYTE OF THE DECODED STREAM IS PARSED AT MOST ONCE, AND WHAT IS
+	// BUILT FROM IT IS CHARGED. Every index pair used to name its own offset,
+	// so K pairs naming the same offset parsed one 400 000-element array K
+	// times and kept every copy: a 1 210-byte file, 0.8 MB charged, 726 MB
+	// retained. Objects of a stream are consecutive and do not overlap
+	// (7.5.7), so a pair whose offset falls inside the span an earlier one
+	// consumed is refused; pairs are parsed in offset order and the later
+	// pair of a duplicated number still wins.
+	//
+	// The graph is charged to the document's account, through the parser
+	// itself and BEFORE each node is built, and is bounded at
+	// objStmParseFactor times the decoded ceiling: a parsed object is larger
+	// than its text (an interface word and a box per number), by up to ~30x
+	// for the smallest ones.
+	order := make([]int, 0, len(pairs))
+	for i, p := range pairs {
+		if p.off >= 0 && p.off <= len(data) {
+			order = append(order, i)
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool { return pairs[order[a]].off < pairs[order[b]].off })
+	parsed := make([]Object, len(pairs))
+	// One account for the whole document, not one per stream: a file of K
+	// streams would otherwise be allowed K times the bound.
+	if d.parsed == nil {
+		d.parsed = newParseMeter(objStmParseFactor*d.budget.limit(), d.budget.Charge) //budgetgate:ok made once per Document (nil check above) and shared by every stream
+	}
+	meter := d.parsed
+	end := 0
+	for _, i := range order {
+		p := pairs[i]
+		if p.off < end {
 			continue
 		}
-		obj, _, err := ParseObject(data[p.off:])
+		ps := &parser{lex: lexer{buf: data[p.off:]}, m: meter}
+		obj, err := ps.parseObject()
 		if err != nil {
+			if errors.Is(err, ErrOverBudget) {
+				// Free what was built: the stream is refused as a whole.
+				return map[int]Object{}, err
+			}
 			continue
 		}
-		objs[p.num] = obj
+		end = p.off + ps.lex.pos
+		parsed[i] = obj
+	}
+	if err := meter.flush(); err != nil {
+		return map[int]Object{}, err
+	}
+	for i, p := range pairs {
+		if parsed[i] != nil {
+			objs[p.num] = parsed[i]
+		}
 	}
 	return objs, nil
 }

@@ -127,6 +127,33 @@ type ContentScanner struct {
 	at     int
 	err    error
 	budget DecodeBudget
+	// opm accounts for what the operation being read has built so far (its
+	// operands and an inline image's dictionary); lastCost is what the last
+	// operation emitted cost.
+	opm      *parseMeter
+	lastCost int64
+}
+
+// maxOperationCost bounds what the operands of ONE operation may retain: a
+// TJ array of a million numbers is 60 MB of objects from 2 MB of text, and the
+// operands wait for an operator that may never come. Real operands are a few
+// hundred bytes; the largest legitimate ones (a long TJ) are a few hundred KB.
+const maxOperationCost = 32 << 20
+
+// costOperation is what one Operation holds besides its operands (the struct,
+// the operator string, its slot); opsParseFactor bounds the whole list at that
+// many times the decode ceiling.
+const (
+	costOperation  = 160
+	opsParseFactor = 16
+)
+
+func (s *ContentScanner) meter() *parseMeter {
+	if s.opm == nil {
+		//budgetgate:ok one meter per scanner, made once and reset per operation: operands are released at each operator, and the list a caller keeps is bounded by OperationsBudget
+		s.opm = newParseMeter(maxOperationCost, nil)
+	}
+	return s.opm
 }
 
 // NewContentScanner reads operations from a decoded content stream.
@@ -199,7 +226,7 @@ func (s *ContentScanner) mark(pos int) {
 // operand parses one operand, an already-read token starting it.
 func (s *ContentScanner) operand(t token) {
 	s.mark(t.pos)
-	p := &parser{lex: s.lex}
+	p := &parser{lex: s.lex, m: s.meter()}
 	o, err := p.parseFrom(t)
 	s.lex = p.lex
 	if err != nil {
@@ -240,6 +267,11 @@ func (s *ContentScanner) emit(op string, img *InlineImage, opPos int) Operation 
 		Start: start, End: s.lex.pos,
 	}
 	s.pending, s.at = nil, -1
+	s.lastCost = 0
+	if s.opm != nil {
+		s.lastCost = maxOperationCost - s.opm.left
+		s.opm = nil
+	}
 	return out
 }
 
@@ -267,7 +299,7 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 		if t.kind != tokName {
 			return nil, &SyntaxError{t.pos, "an inline image key is not a name"}
 		}
-		p := &parser{lex: s.lex}
+		p := &parser{lex: s.lex, m: s.meter()}
 		v, err := p.parseObject()
 		s.lex = p.lex
 		if err != nil {
@@ -308,10 +340,20 @@ func OperationsBudget(data []byte, b DecodeBudget) ([]Operation, error) {
 	s := NewContentScanner(data)
 	s.budget = b
 	var out []Operation
+	// The operations are all kept, so what they retain is bounded by the
+	// budget's ceiling: their operands, plus the slot each takes in the list.
+	// Streaming through Next retains one operation at a time and is not
+	// bounded here. The hook is not called: it counts decoded bytes.
+	left := opsParseFactor * b.limit()
 	for {
 		op, ok := s.Next()
 		if !ok {
 			return out, s.Err()
+		}
+		cost := s.lastCost + costOperation
+		left -= cost
+		if left < 0 {
+			return out, fmt.Errorf("reader: parsed operations exceed their budget: %w", ErrOverBudget)
 		}
 		out = append(out, op)
 	}
