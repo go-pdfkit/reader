@@ -128,7 +128,15 @@ func errDecodedLimit(limit int64) error {
 // SetDecodeBudget sets the budget every decode made through this document
 // uses: [Document.DecodeStream], the page-content accessors, and every filter
 // they run. Call it before decoding; it is not safe to change concurrently.
-func (d *Document) SetDecodeBudget(b DecodeBudget) { d.budget = b }
+func (d *Document) SetDecodeBudget(b DecodeBudget) {
+	if d.acct != nil {
+		// The document's account follows the budget: what it has used stays
+		// used, its ceiling and its hook are the new budget's.
+		d.acct.left += d.allowance(b) - d.allowance(d.budget)
+		d.acct.charge = b.Charge
+	}
+	d.budget = b
+}
 
 // DecodeBudget returns the budget the document decodes under.
 func (d *Document) DecodeBudget() DecodeBudget { return d.budget }

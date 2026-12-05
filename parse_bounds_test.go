@@ -217,7 +217,8 @@ func TestObjectStreamGraphIsChargedAndBounded(t *testing.T) {
 			t.Fatalf("a graph of %d elements was built under a %d-byte ceiling: err=%v", m, limit, err)
 		}
 	}
-	if max := int64(objStmParseFactor)*limit + parseChargeChunk; charged > max+int64(limit) {
+	// The hook also hears the stream's own decoded bytes, up to limit.
+	if max := d.allowance(d.budget) + parseChargeChunk + limit; charged > max {
 		t.Errorf("charged %d bytes, more than the bound %d", charged, max)
 	}
 
@@ -259,13 +260,13 @@ func TestParserRefusesEachKindOfNodeBeforeBuildingIt(t *testing.T) {
 		{"<</A 1>>", costDictBase - 1},
 		{"<</A 1>>", costDictBase + costDictEntry},
 	} {
-		p := &parser{lex: lexer{buf: []byte(c.src)}, m: newParseMeter(c.room, nil)}
+		p := &parser{lex: newLexer([]byte(c.src), 0, newParseMeter(c.room, nil))}
 		if _, err := p.parseObject(); !errors.Is(err, ErrOverBudget) {
 			t.Errorf("%q with room for %d bytes: err %v, want ErrOverBudget", c.src, c.room, err)
 		}
 	}
 	// And the same inputs with room to spare parse.
-	p := &parser{lex: lexer{buf: []byte("<</A [1 1.5 (abc) /N true]>>")}, m: newParseMeter(1<<20, nil)}
+	p := &parser{lex: newLexer([]byte("<</A [1 1.5 (abc) /N true]>>"), 0, newParseMeter(1<<20, nil))}
 	if _, err := p.parseObject(); err != nil {
 		t.Errorf("with room to spare: %v", err)
 	}
@@ -276,8 +277,9 @@ func TestParserRefusesEachKindOfNodeBeforeBuildingIt(t *testing.T) {
 func TestObjectStreamHookRefusingAtTheEndIsHonoured(t *testing.T) {
 	stop := errors.New("account full")
 	file := pbSharedOffsets(t, 1, 10)
+	armed := false
 	d, err := OpenWithOptions(file, WithDecodeBudget(DecodeBudget{Charge: func(n int64) error {
-		if n >= costScalar*10 {
+		if armed && n >= costScalar*10 {
 			return stop
 		}
 		return nil
@@ -285,6 +287,9 @@ func TestObjectStreamHookRefusingAtTheEndIsHonoured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	armed = true
+	// Open may have parsed the stream already; make it do so again, armed.
+	d.objStms, d.cache = map[int]map[int]Object{}, map[int]Object{}
 	if _, err := d.Get(Ref{Num: 1000}); !errors.Is(err, stop) {
 		if o, _ := d.Get(Ref{Num: 1000}); o != nil && o != (Null{}) {
 			t.Errorf("the hook refused the stream's graph, yet it was built: %v", err)
@@ -302,11 +307,11 @@ func TestParserChargesEmptyContainersAndUnmeteredParsesFreely(t *testing.T) {
 		{"[]", costArrayBase - 1},
 		{"<<>>", costDictBase - 1},
 	} {
-		p := &parser{lex: lexer{buf: []byte(c.src)}, m: newParseMeter(c.room, nil)}
+		p := &parser{lex: newLexer([]byte(c.src), 0, newParseMeter(c.room, nil))}
 		if _, err := p.parseObject(); !errors.Is(err, ErrOverBudget) {
 			t.Errorf("%q with room for %d bytes: err %v, want ErrOverBudget", c.src, c.room, err)
 		}
-		p = &parser{lex: lexer{buf: []byte(c.src)}, m: newParseMeter(c.room+1, nil)}
+		p = &parser{lex: newLexer([]byte(c.src), 0, newParseMeter(c.room+1+int64(len(c.src)), nil))}
 		if _, err := p.parseObject(); err != nil {
 			t.Errorf("%q with exact room: %v", c.src, err)
 		}
@@ -344,7 +349,7 @@ func TestObjectStreamRefusalIsReturnedNotSkipped(t *testing.T) {
 // The bound is the document's, not each object stream's: two streams that each
 // fit under it, but not together, are not both built.
 func TestObjectStreamsShareOneParseAccount(t *testing.T) {
-	body := "[" + strings.Repeat("1 ", 150) + "]" // ~9.6 KB of parsed objects
+	body := "[" + strings.Repeat("1 ", 300) + "]" // ~19 KB of parsed objects
 	var f bytes.Buffer
 	f.WriteString("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n")
 	for i, num := range []int{3, 4} {
@@ -360,7 +365,7 @@ func TestObjectStreamsShareOneParseAccount(t *testing.T) {
 	}
 	delete(d.objStms, 3)
 	delete(d.objStms, 4)
-	d.parsed = nil
+	d.acct = nil
 	first, err1 := d.objectStream(3)
 	second, err2 := d.objectStream(4)
 	if err1 != nil || len(first) != 1 {
@@ -385,15 +390,13 @@ func TestContentOperandsAreBoundedPerOperation(t *testing.T) {
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 200<<20 {
 		t.Errorf("scanning allocated %d bytes before refusing", alloc)
 	}
-	// A refused operand does not stop the stream: the next operation is read.
-	found := false
+	// A refused operand ends the scan: the account is the lexer's, and stepping
+	// a byte past it to look for a next operation would rescan the stream once
+	// per byte. The error says so; the operations before it are kept.
 	for _, op := range ops {
 		if op.Operator == "m" {
-			found = true
+			t.Errorf("the scan went on past a refused operand: %v", ops)
 		}
-	}
-	if !found {
-		t.Errorf("the operation after the refused operand was lost: %v", ops)
 	}
 
 	// A long but ordinary TJ is untouched.

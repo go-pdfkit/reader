@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 )
 
@@ -148,17 +149,11 @@ const (
 	opsParseFactor = 16
 )
 
-func (s *ContentScanner) meter() *parseMeter {
-	if s.opm == nil {
-		//budgetgate:ok one meter per scanner, made once and reset per operation: operands are released at each operator, and the list a caller keeps is bounded by OperationsBudget
-		s.opm = newParseMeter(maxOperationCost, nil)
-	}
-	return s.opm
-}
-
 // NewContentScanner reads operations from a decoded content stream.
 func NewContentScanner(data []byte) *ContentScanner {
-	return &ContentScanner{lex: lexer{buf: data}, at: -1}
+	//budgetgate:ok one meter per scanner, made once and reset per operation: operands are released at each operator, and the list a caller keeps is bounded by OperationsBudget
+	m := newParseMeter(maxOperationCost, nil)
+	return &ContentScanner{lex: newLexer(data, 0, m), opm: m, at: -1}
 }
 
 // SetDecodeBudget sets the budget under which the scanner decodes inline images
@@ -176,6 +171,14 @@ func (s *ContentScanner) Next() (Operation, bool) {
 		t, err := s.lex.next()
 		if err != nil {
 			s.note(err)
+			if errors.Is(err, ErrOverBudget) {
+				// The operation has used its account. Stepping over a byte and
+				// lexing again would scan the rest of the stream once more for
+				// every byte, which is the quadratic walk the account is there to
+				// stop: the scan ends here.
+				s.lex.pos = len(s.lex.buf)
+				return Operation{}, false
+			}
 			// Step over the byte that would not parse and carry on.
 			if s.lex.pos < len(s.lex.buf) {
 				s.lex.pos++
@@ -226,11 +229,15 @@ func (s *ContentScanner) mark(pos int) {
 // operand parses one operand, an already-read token starting it.
 func (s *ContentScanner) operand(t token) {
 	s.mark(t.pos)
-	p := &parser{lex: s.lex, m: s.meter()}
+	p := &parser{lex: s.lex}
 	o, err := p.parseFrom(t)
 	s.lex = p.lex
 	if err != nil {
 		s.note(err)
+		if errors.Is(err, ErrOverBudget) {
+			s.lex.pos = len(s.lex.buf) // see Next: the scan ends
+			return
+		}
 		if s.lex.pos < len(s.lex.buf) {
 			s.lex.pos++
 		}
@@ -267,11 +274,8 @@ func (s *ContentScanner) emit(op string, img *InlineImage, opPos int) Operation 
 		Start: start, End: s.lex.pos,
 	}
 	s.pending, s.at = nil, -1
-	s.lastCost = 0
-	if s.opm != nil {
-		s.lastCost = maxOperationCost - s.opm.left
-		s.opm = nil
-	}
+	s.lastCost = maxOperationCost - s.opm.left
+	s.opm.left, s.opm.pending, s.opm.refused = maxOperationCost, 0, nil
 	return out
 }
 
@@ -299,7 +303,7 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 		if t.kind != tokName {
 			return nil, &SyntaxError{t.pos, "an inline image key is not a name"}
 		}
-		p := &parser{lex: s.lex, m: s.meter()}
+		p := &parser{lex: s.lex}
 		v, err := p.parseObject()
 		s.lex = p.lex
 		if err != nil {

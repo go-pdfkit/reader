@@ -35,7 +35,90 @@ type Document struct {
 	encryptKnown bool
 	repaired     bool
 	budget       DecodeBudget
-	parsed       *parseMeter // what every object stream of this document may build, together
+	acct         *parseMeter // THE account: everything this document scans or builds from the file, together
+	spans        []span      // the plain objects already read, by start offset, for a rebuilt file
+	xrefErr      error       // the account's refusal while entries were being recorded
+}
+
+// A span is the part of the file one plain object was read from.
+type span struct{ start, end int }
+
+// costXrefEntry is what one cross-reference entry holds: a map slot and its
+// key, with growth slack, from as little as nine bytes of file.
+const costXrefEntry = 96
+
+// account returns the document's single account, making it on first use from
+// the budget in force. Every parse a document makes — a plain object, an
+// object stream, a table, the rebuild's scans — draws from it, and so does
+// every byte the lexers behind them consume.
+func (d *Document) account() *parseMeter {
+	if d.acct == nil {
+		//budgetgate:ok made once per Document (nil check above) and shared by every parse it makes
+		d.acct = newParseMeter(d.allowance(d.budget), d.budget.Charge)
+	}
+	return d.acct
+}
+
+// allowance is the account's ceiling under budget b: objStmParseFactor times
+// the decoded ceiling, plus what reading the file itself a few times over costs
+// (so that a small decode ceiling does not make the file unreadable), plus a
+// 4 KiB floor.
+func (d *Document) allowance(b DecodeBudget) int64 {
+	return objStmParseFactor*b.limit() + 4*int64(len(d.buf)) + 4<<10
+}
+
+// parseIndirect parses the plain object at the start of b on the document's
+// account and hands what was not yet reported to the hook.
+func (d *Document) parseIndirect(b []byte, resolve Resolver) (Ref, Object, int, error) {
+	ref, obj, n, err := parseIndirectWith(b, resolve, d.account())
+	if ferr := d.acct.flush(); ferr != nil && err == nil {
+		return Ref{}, nil, 0, ferr
+	}
+	return ref, obj, n, err
+}
+
+// noteRead records that [start, end) of the file was read as one plain
+// object. spans stays sorted and disjoint (overlaps are merged), so both this
+// and insideRead are a binary search.
+func (d *Document) noteRead(start, end int) {
+	i := sort.Search(len(d.spans), func(i int) bool { return d.spans[i].end > start })
+	j := i
+	for j < len(d.spans) && d.spans[j].start < end {
+		if d.spans[j].start < start {
+			start = d.spans[j].start
+		}
+		if d.spans[j].end > end {
+			end = d.spans[j].end
+		}
+		j++
+	}
+	d.spans = append(d.spans[:i], append([]span{{start, end}}, d.spans[j:]...)...)
+}
+
+// insideRead reports whether off lies strictly inside the text of a plain
+// object this document has already read. ⛔ The rebuild registers every
+// "N G obj" in the file, including those a string or a stream carries as data,
+// and each of them parses to the end of the text that holds it: K of them
+// nested in one another is K reads of up to the whole file, each retained.
+// Objects of a file do not overlap, so a header inside one is not a second
+// object. This is the cheap half: it catches the nesting that is read outside
+// in. The account every read draws on is the half that holds whatever order the
+// reads come in.
+func (d *Document) insideRead(off int) bool {
+	i := sort.Search(len(d.spans), func(i int) bool { return d.spans[i].end > off })
+	return i < len(d.spans) && d.spans[i].start < off
+}
+
+// recordXref notes one cross-reference entry on the account; a refusal is
+// kept for the caller that is reading the table and the entry is dropped.
+func (d *Document) recordXref() bool {
+	if err := d.account().spend(costXrefEntry); err != nil {
+		if d.xrefErr == nil {
+			d.xrefErr = err
+		}
+		return false
+	}
+	return true
 }
 
 // Open parses the cross-reference information of a PDF file held in memory,
@@ -155,9 +238,21 @@ func (d *Document) getAtOffset(num int, e xrefEntry) (Object, error) {
 	if e.offset < 0 || e.offset >= int64(len(d.buf)) {
 		return d.retryAfterRepair(num, fmt.Errorf("reader: object %d is at offset %d, outside the file", num, e.offset))
 	}
-	got, obj, _, err := ParseIndirectObject(d.buf[e.offset:], d.Get)
+	if d.repaired && d.insideRead(int(e.offset)) {
+		// A rebuilt file's headers include every "N G obj" inside a string or a
+		// stream; one that starts inside an object already read is that
+		// object's text, not an object (see [Document.insideRead]).
+		return Null{}, nil
+	}
+	got, obj, n, err := d.parseIndirect(d.buf[e.offset:], d.Get)
 	if err != nil {
+		if errors.Is(err, ErrOverBudget) {
+			return nil, err
+		}
 		return d.retryAfterRepair(num, err)
+	}
+	if d.repaired {
+		d.noteRead(int(e.offset), int(e.offset)+n)
 	}
 	if got.Num != num {
 		return d.retryAfterRepair(num, fmt.Errorf("reader: offset %d holds object %d, not %d", e.offset, got.Num, num))
@@ -180,10 +275,14 @@ func (d *Document) retryAfterRepair(num int, cause error) (Object, error) {
 	if !ok || e.kind != 'n' || e.offset >= int64(len(d.buf)) {
 		return Null{}, nil
 	}
-	got, obj, _, err := ParseIndirectObject(d.buf[e.offset:], d.Get)
+	got, obj, n, err := d.parseIndirect(d.buf[e.offset:], d.Get)
+	if errors.Is(err, ErrOverBudget) {
+		return nil, err
+	}
 	if err != nil || got.Num != num {
 		return Null{}, nil
 	}
+	d.noteRead(int(e.offset), int(e.offset)+n)
 	if d.decrypt != nil {
 		obj = d.decrypt.decryptObject(num, got.Gen, obj)
 	}
@@ -267,12 +366,18 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		n64 = ceiling
 	}
 	n := int(n64)
-	l := &lexer{buf: data[:first]}
+	acct := d.account()
+	l := newLexer(data[:first], 0, acct)
 	type pair struct{ num, off int }
 	pairs := make([]pair, 0, n)
 	for i := 0; i < n; i++ {
 		t1, err1 := l.next()
 		t2, err2 := l.next()
+		for _, e := range []error{err1, err2} {
+			if errors.Is(e, ErrOverBudget) {
+				return map[int]Object{}, e
+			}
+		}
 		if err1 != nil || err2 != nil || t1.kind != tokInteger || t2.kind != tokInteger {
 			break
 		}
@@ -301,19 +406,23 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	sort.SliceStable(order, func(a, b int) bool { return pairs[order[a]].off < pairs[order[b]].off })
 	parsed := make([]Object, len(pairs))
 	// One account for the whole document, not one per stream: a file of K
-	// streams would otherwise be allowed K times the bound.
-	if d.parsed == nil {
-		d.parsed = newParseMeter(objStmParseFactor*d.budget.limit(), d.budget.Charge) //budgetgate:ok made once per Document (nil check above) and shared by every stream
-	}
-	meter := d.parsed
+	// streams would otherwise be allowed K times the bound. It is the SAME one
+	// the plain objects and the tables draw on, and its lexers charge every
+	// byte they read.
 	end := 0
 	for _, i := range order {
 		p := pairs[i]
 		if p.off < end {
 			continue
 		}
-		ps := &parser{lex: lexer{buf: data[p.off:]}, m: meter}
+		ps := &parser{lex: newLexer(data[p.off:], 0, acct)}
 		obj, err := ps.parseObject()
+		// ⛔ A PAIR THAT FAILS HAS STILL READ ITS BYTES: the span moves past
+		// them whether or not an object came out, so the next pair that names an
+		// offset inside is refused instead of reading the same bytes again. K
+		// pairs naming one unterminated string used to read it K times (a
+		// 714-byte file, 22.5 s). At least one byte, so the walk always advances.
+		end = p.off + max(ps.lex.pos, 1)
 		if err != nil {
 			if errors.Is(err, ErrOverBudget) {
 				// Free what was built: the stream is refused as a whole.
@@ -321,10 +430,9 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 			}
 			continue
 		}
-		end = p.off + ps.lex.pos
 		parsed[i] = obj
 	}
-	if err := meter.flush(); err != nil {
+	if err := acct.flush(); err != nil {
 		return map[int]Object{}, err
 	}
 	for i, p := range pairs {

@@ -902,7 +902,7 @@ func (d *Document) readHintTables(lin *Linearization) (*hintTables, error) {
 		return nil, fmt.Errorf("%w: /H puts the hint stream at byte %d of a %d-byte file",
 			errHintTable, lin.HintOffset, len(d.buf))
 	}
-	_, o, _, err := ParseIndirectObject(d.buf[lin.HintOffset:], d.Get)
+	_, o, _, err := d.parseIndirect(d.buf[lin.HintOffset:], d.Get)
 	if err != nil {
 		return nil, fmt.Errorf("%w: the hint stream at byte %d does not parse: %v",
 			errHintTable, lin.HintOffset, err)
