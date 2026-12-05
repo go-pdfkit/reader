@@ -2,7 +2,6 @@ package reader
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 )
 
@@ -171,15 +170,10 @@ func (s *ContentScanner) Next() (Operation, bool) {
 		t, err := s.lex.next()
 		if err != nil {
 			s.note(err)
-			if errors.Is(err, ErrOverBudget) {
-				// The operation has used its account. Stepping over a byte and
-				// lexing again would scan the rest of the stream once more for
-				// every byte, which is the quadratic walk the account is there to
-				// stop: the scan ends here.
-				s.lex.pos = len(s.lex.buf)
-				return Operation{}, false
-			}
-			// Step over the byte that would not parse and carry on.
+			// Step over the byte that would not parse and carry on. A refused
+			// account is sticky and answers next() before any work, so stepping
+			// to the end of the stream costs one comparison per byte, not a
+			// scan: no special case is needed to stop the quadratic walk.
 			if s.lex.pos < len(s.lex.buf) {
 				s.lex.pos++
 				continue
@@ -234,10 +228,6 @@ func (s *ContentScanner) operand(t token) {
 	s.lex = p.lex
 	if err != nil {
 		s.note(err)
-		if errors.Is(err, ErrOverBudget) {
-			s.lex.pos = len(s.lex.buf) // see Next: the scan ends
-			return
-		}
 		if s.lex.pos < len(s.lex.buf) {
 			s.lex.pos++
 		}
