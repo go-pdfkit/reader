@@ -373,11 +373,8 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	for i := 0; i < n; i++ {
 		t1, err1 := l.next()
 		t2, err2 := l.next()
-		for _, e := range []error{err1, err2} {
-			if errors.Is(e, ErrOverBudget) {
-				return map[int]Object{}, e
-			}
-		}
+		// A refusal ends the loop here like any other lexer error, and is
+		// returned once, by the flush below: the account remembers it.
 		if err1 != nil || err2 != nil || t1.kind != tokInteger || t2.kind != tokInteger {
 			break
 		}
@@ -424,14 +421,13 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		// 714-byte file, 22.5 s). At least one byte, so the walk always advances.
 		end = p.off + max(ps.lex.pos, 1)
 		if err != nil {
-			if errors.Is(err, ErrOverBudget) {
-				// Free what was built: the stream is refused as a whole.
-				return map[int]Object{}, err
-			}
+			// A refusal is remembered by the account, whose every later parse
+			// fails before any work; the flush below returns it once.
 			continue
 		}
 		parsed[i] = obj
 	}
+	// Free what was built: a refused stream is refused as a whole.
 	if err := acct.flush(); err != nil {
 		return map[int]Object{}, err
 	}

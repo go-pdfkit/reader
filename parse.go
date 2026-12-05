@@ -31,7 +31,8 @@ const (
 // A parseMeter bounds and accounts for what one run of parsing retains. The
 // parser charges BEFORE it builds each node, so a hostile stream is refused
 // while it is being read, not after the graph exists. Nil means unmetered,
-// which is only used for input the file's own size already bounds.
+// which no longer exists: every lexer carries one, and the public entries take
+// a default account.
 type parseMeter struct {
 	left    int64
 	charge  func(int64) error
