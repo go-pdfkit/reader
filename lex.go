@@ -120,6 +120,7 @@ func (l *lexer) skipSpace() {
 // lexer's account whether or not a token came out of them.
 func (l *lexer) next() (token, error) {
 	if l.m.refused != nil {
+		l.m.asked++
 		return token{}, l.m.refused // before any work is done for a refused account
 	}
 	from := l.pos

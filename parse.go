@@ -43,6 +43,11 @@ type parseMeter struct {
 	// on asking, and each ask scans its object in full before being refused —
 	// the walk the account exists to stop, merely starting later.
 	refused error
+	// asked counts the requests made of an account after it refused: the work a
+	// caller did for a refusal it had not heard. A parser that stops at the first
+	// refusal leaves it at zero; a test reads it to tell a check that was made
+	// from one the account's own memory made harmless.
+	asked int
 }
 
 // errParsedOverBudget is one value, not one per refusal: a scanner that steps
@@ -58,6 +63,7 @@ func newParseMeter(limit int64, charge func(int64) error) *parseMeter {
 // chunks, so a refusal can overshoot by at most one chunk of nodes.
 func (m *parseMeter) spend(n int64) error {
 	if m.refused != nil {
+		m.asked++
 		return m.refused
 	}
 	// A refused charge leaves the balance as it was: what was refused is not
