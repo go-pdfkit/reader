@@ -439,6 +439,10 @@ func oracleRepros(tb testing.TB) map[string][]byte {
 		"r10 nested closed 8000":     oracleNested(8000, true),
 		"r10 nested open 8000":       oracleNested(8000, false),
 		"r10 nested open 16000":      oracleNested(16000, false),
+		// Round 12: the oracle drove Signatures only over the seed, so a shared
+		// /ByteRange array copied once per field passed unseen.
+		"r12 signatures x shared array": r12SigFields(2000, 20_000),
+		"r12 encrypt length 136":        r12Encrypted(2, 3, 136),
 	}
 }
 

@@ -376,9 +376,13 @@ func (w *sigWalk) signature(field string, sd Dict, h holder) Signature {
 		s.Err = fmt.Errorf("%w: the signature dictionary has no /ByteRange array", ErrByteRange)
 		return s
 	}
-	// The array is as long as the file made it, so at most half the file's size
-	// in entries: no bound of its own is needed, and checkByteRange refuses any
-	// length but four.
+	// ⛔ Refused BEFORE the copy: one shared indirect array of N entries named by
+	// M fields would otherwise cost M*N*8 bytes, retained and uncharged.
+	// checkByteRange refuses any length but four anyway.
+	if len(arr) != 4 {
+		s.Err = fmt.Errorf("%w: %d numbers: exactly two ranges are accepted, with one gap for the /Contents", ErrByteRange, len(arr))
+		return s
+	}
 	s.ByteRange = make([]int64, len(arr))
 	for i, e := range arr {
 		// Direct integers only: Table 252 has every value of a signature

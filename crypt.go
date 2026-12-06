@@ -153,7 +153,11 @@ func newDecryptor(enc Dict, id []byte, password string, r Resolver) (*decryptor,
 		return nil, fmt.Errorf("reader: /Encrypt has no usable /V and /R")
 	}
 	length := int(intOf(resolved(enc, "Length", r), 40))
-	if length < 40 || length > 256 || length%8 != 0 {
+	// ISO 32000-1 §7.6.1 Table 20: /Length is 40 to 128 bits, a multiple of 8,
+	// for the RC4 and MD5 handlers (/V 2, 3 and the 128 bits of /V 4); 256 is
+	// the AES-256 handler's, which never reaches this derivation. The MD5 digest
+	// is 16 bytes, so a longer key cannot be sliced out of it.
+	if length < 40 || length > 128 || length%8 != 0 {
 		length = 40
 	}
 	dec := &decryptor{revision: rev}
@@ -280,8 +284,16 @@ func padPassword(p []byte) []byte {
 	return out
 }
 
+// legacyKeyBytes bounds a key length to what an MD5 digest can supply: five
+// bytes (40 bits) to sixteen (128). Whatever length a file declares, it is
+// never used to slice a digest outside that range.
+func legacyKeyBytes(n int) int {
+	return min(max(n, 5), md5.Size)
+}
+
 // legacyFileKey is algorithm 2: the file encryption key from a padded password.
 func legacyFileKey(padded, owner, id []byte, perm int32, n, rev int, metadata bool) []byte {
+	n = legacyKeyBytes(n)
 	h := md5.New()
 	h.Write(padded)
 	h.Write(owner)
@@ -329,7 +341,7 @@ func userFromOwner(password, owner []byte, n, rev int) []byte {
 			key = s[:]
 		}
 	}
-	key = key[:n]
+	key = key[:legacyKeyBytes(n)]
 	if rev == 2 {
 		return rc4Bytes(key, owner[:32])
 	}
