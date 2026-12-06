@@ -149,7 +149,8 @@ func TestR13SpanLengthIsCharged(t *testing.T) {
 	// Nothing left: refused at the first object.
 	d, lin := build()
 	d.account().left = 0
-	if _, _, err := spanLength(d.buf, d, lin, 1, 2); !errors.Is(err, ErrOverBudget) {
+	// (an object the table does not list: the step is refused BEFORE it looks)
+	if _, _, err := spanLength(d.buf, d, lin, 5, 2); !errors.Is(err, ErrOverBudget) {
 		t.Errorf("an empty account: %v, want a refusal", err)
 	}
 	// Enough for the step but not for the bytes it measured.
