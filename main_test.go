@@ -92,6 +92,10 @@ func calibrateOnce() time.Duration {
 var suiteSlowdown = 1.0
 
 func TestMain(m *testing.M) {
+	// ⛔ The flags are read HERE, so they must be parsed here: Lookup on an
+	// unparsed set sees every value empty, and the watchdog then killed each
+	// -fuzz run at two minutes (round 14).
+	flag.Parse()
 	// A fuzzing run is long on purpose and is bounded by its own -fuzztime.
 	if f := flag.Lookup("test.fuzz"); f == nil || f.Value.String() == "" {
 		slow, took := calibrate()

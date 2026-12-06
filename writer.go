@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -197,7 +198,41 @@ type Writer struct {
 	err     error
 	pack    bool
 	encrypt *encrypter
+
+	// limited says SetBudget was called; left is what remains of it.
+	limited bool
+	left    int64
 }
+
+// ErrOutputBudget is what a write that outgrew its budget reports.
+var ErrOutputBudget = errors.New("reader: the output outgrew its budget")
+
+// SetBudget bounds the whole write: every byte put into the file and every unit
+// a caller charges with [Writer.Spend] draw on this ONE number, and when it is
+// gone the writer refuses — [Writer.Err] and [Writer.Finish] report
+// [ErrOutputBudget] — instead of producing a file in proportion to something
+// other than the input. ⛔ THE BOUND LIVES IN THE WRITER, not at the walks that
+// feed it: a walk nobody remembered to bound still cannot write past it.
+func (w *Writer) SetBudget(n int64) { w.limited, w.left = true, n }
+
+// Spend charges n units of work to the budget and reports whether the write may
+// go on. A walk that copies the input graph into the output charges what it
+// visits; with no budget set it always says yes.
+func (w *Writer) Spend(n int64) bool {
+	if !w.limited {
+		return true
+	}
+	if n < 0 || w.left < n {
+		w.left = 0
+		w.note(ErrOutputBudget)
+		return false
+	}
+	w.left -= n
+	return true
+}
+
+// Spent reports whether the budget has been exceeded.
+func (w *Writer) Spent() bool { return w.limited && errors.Is(w.err, ErrOutputBudget) }
 
 // NewWriter starts a file with the given version in its header, "1.7" when the
 // version is empty. Objects are written one after another and the file ends in
@@ -251,9 +286,17 @@ func (w *Writer) Put(ref Ref, o Object) {
 	if ref.Num >= w.next {
 		w.next = ref.Num + 1
 	}
+	if w.Spent() {
+		return
+	}
 	// A stream cannot go inside another stream, and only generation zero may
 	// be packed; everything else can wait to be gathered up at the end.
 	if _, isStream := o.(*Stream); w.pack && !isStream && ref.Gen == 0 {
+		// Packed objects are written at Finish, so what they will weigh is
+		// charged here, where a refusal can still stop the walk feeding them.
+		if w.limited && !w.Spend(int64(len(AppendObject(nil, o)))+objectOverhead) {
+			return
+		}
 		w.pending = append(w.pending, pendingObject{ref: ref, obj: o})
 		return
 	}
@@ -292,11 +335,19 @@ func (w *Writer) compressStream(o Object) Object {
 
 // emit writes an object and remembers where it went.
 func (w *Writer) emit(ref Ref, o Object) {
+	body := AppendObject(nil, o)
+	if !w.Spend(int64(len(body)) + objectOverhead) {
+		return
+	}
 	w.offsets[ref.Num] = w.buf.Len()
 	fmt.Fprintf(&w.buf, "%d %d obj\n", ref.Num, ref.Gen)
-	w.buf.Write(AppendObject(nil, o))
+	w.buf.Write(body)
 	w.buf.WriteString("\nendobj\n")
 }
+
+// objectOverhead is what an object costs besides its body: its header, its
+// trailer and its cross-reference entry.
+const objectOverhead = 48
 
 // cloneDict copies a dictionary one level deep.
 func cloneDict(d Dict) Dict {

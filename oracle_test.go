@@ -306,6 +306,13 @@ func oracleFree(file []byte) {
 		} else {
 			w = NewWriter("1.7")
 		}
+		// A tight budget: what the file's own objects make cannot outgrow it.
+		touch("Writer.SetBudget")
+		w.SetBudget(1 << 20)
+		touch("Writer.Spend")
+		_ = w.Spend(1)
+		touch("Writer.Spent")
+		_ = w.Spent()
 		touch("Writer.Reserve")
 		ref := w.Reserve()
 		touch("Writer.Put")
