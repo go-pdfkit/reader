@@ -294,9 +294,7 @@ func (w *Writer) Put(ref Ref, o Object) {
 	if _, isStream := o.(*Stream); w.pack && !isStream && ref.Gen == 0 {
 		// Packed objects are written at Finish, so what they will weigh is
 		// charged here, where a refusal can still stop the walk feeding them.
-		if w.limited && !w.Spend(int64(len(AppendObject(nil, o)))+objectOverhead) {
-			return
-		}
+		w.chargePacked(o)
 		w.pending = append(w.pending, pendingObject{ref: ref, obj: o})
 		return
 	}
@@ -331,6 +329,14 @@ func (w *Writer) compressStream(o Object) Object {
 	out := &Stream{Dict: cloneDict(s.Dict), Raw: flateCompress(s.Raw)}
 	out.Dict["Filter"] = Name("FlateDecode")
 	return out
+}
+
+// chargePacked charges a packed object's weight when a budget is set; a refusal
+// is noted, and the next Put (which sees Spent) stops the walk feeding it.
+func (w *Writer) chargePacked(o Object) {
+	if w.limited {
+		w.Spend(int64(len(AppendObject(nil, o))) + objectOverhead)
+	}
 }
 
 // emit writes an object and remembers where it went.
