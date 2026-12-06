@@ -291,7 +291,7 @@ func TestDigitsBack(t *testing.T) {
 
 func TestScanTrailers(t *testing.T) {
 	b := []byte("trailer\n<< /A 1 >>\ntrailer\n]\ntrailer\n42\n")
-	got := scanTrailers(b)
+	got := scanTrailers(b, newParseMeter(1<<20, nil))
 	if len(got) != 1 {
 		t.Fatalf("got %d trailers: %v", len(got), got)
 	}

@@ -32,7 +32,7 @@ func (d *Document) findStartxref() (int64, error) {
 	if i < 0 {
 		return 0, fmt.Errorf("reader: no startxref in the last %d bytes", startxrefWindow)
 	}
-	l := &lexer{buf: d.buf, pos: from + i + len("startxref")}
+	l := newLexer(d.buf, from+i+len("startxref"), d.account())
 	t, err := l.next()
 	if err != nil {
 		return 0, err
@@ -100,7 +100,7 @@ func (d *Document) setEntry(num int, e xrefEntry) {
 	if num < 0 {
 		return
 	}
-	if _, ok := d.xref[num]; !ok {
+	if _, ok := d.xref[num]; !ok && d.recordXref() {
 		d.xref[num] = e
 	}
 }
@@ -111,15 +111,15 @@ func (d *Document) readXrefSection(off int64) (Dict, error) {
 	if off < 0 || off >= int64(len(d.buf)) {
 		return nil, fmt.Errorf("reader: cross-reference offset %d is outside the file", off)
 	}
-	l := &lexer{buf: d.buf, pos: int(off)}
+	l := newLexer(d.buf, int(off), d.account())
 	t, err := l.next()
 	if err != nil {
 		return nil, err
 	}
 	if t.kind == tokKeyword && string(t.text) == "xref" {
-		return d.readXrefTable(l)
+		return d.readXrefTable(&l)
 	}
-	_, obj, _, err := ParseIndirectObject(d.buf[off:], nil)
+	_, obj, _, err := d.parseIndirect(d.buf[off:], nil)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +134,7 @@ func (d *Document) readXrefSection(off int64) (Dict, error) {
 // consumed, up to and including its trailer dictionary.
 func (d *Document) readXrefTable(l *lexer) (Dict, error) {
 	p := &parser{lex: *l}
+	defer func() { d.acct.flush() }() //nolint:errcheck // the account keeps its own refusal; the loop's errors carry it
 	for {
 		save := p.lex.pos
 		t, err := p.lex.next()
@@ -201,10 +202,11 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 // readXrefStream reads the /Type /XRef stream form. Its own data is never
 // encrypted, so it is decoded without the document's decryptor.
 func (d *Document) readXrefStream(s *Stream) (Dict, error) {
-	data, img, err := Decode(s.Dict, s.Raw, nil)
-	if err != nil {
-		return nil, err
+	dec := DecodeRecoveringBudget(s.Dict, s.Raw, nil, d.budget)
+	if dec.Recovered {
+		return nil, dec.Cause
 	}
+	data, img := dec.Data, dec.Image
 	if img != "" {
 		return nil, fmt.Errorf("reader: the cross-reference stream is filtered as an image")
 	}

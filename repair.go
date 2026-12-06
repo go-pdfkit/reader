@@ -3,6 +3,7 @@ package reader
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -18,8 +19,14 @@ func (d *Document) repair() error {
 	d.objStms = map[int]map[int]Object{}
 	d.pages = nil
 	d.xref = map[int]xrefEntry{}
+	d.spans = nil
 
 	for _, h := range scanObjectHeaders(d.buf) {
+		// Each header is a map entry made from as little as nine bytes of file,
+		// so it is charged: the scan found them, but the table is what is kept.
+		if err := d.account().spend(costXrefEntry); err != nil {
+			return err
+		}
 		// A later definition wins, so the entry is overwritten unconditionally
 		// rather than through setEntry.
 		d.xref[h.num] = xrefEntry{kind: 'n', offset: int64(h.offset), gen: h.gen}
@@ -86,7 +93,7 @@ func (d *Document) establishDecryption() error {
 // The cross-reference streams come highest object number first, an incremental
 // update having appended both its new objects and its new table to the file.
 func (d *Document) trailerCandidates() []Dict {
-	out := append([]Dict{d.trailer}, scanTrailers(d.buf)...)
+	out := append([]Dict{d.trailer}, scanTrailers(d.buf, d.account())...)
 
 	nums := make([]int, 0, len(d.xref))
 	for num := range d.xref {
@@ -115,7 +122,7 @@ func (d *Document) trailerCandidates() []Dict {
 // catalogue; and failing both, a catalogue built over whatever pages survive.
 func (d *Document) loadRepairedTrailer() {
 	previous := d.trailer
-	for _, tr := range scanTrailers(d.buf) {
+	for _, tr := range scanTrailers(d.buf, d.account()) {
 		d.trailer = tr
 		if _, err := d.Catalog(); err == nil {
 			return
@@ -319,7 +326,9 @@ func digitsBack(b []byte, p int) (int, int, bool) {
 }
 
 // scanTrailers finds the file's trailer dictionaries, newest first.
-func scanTrailers(b []byte) []Dict {
+// Every parse draws from m, the Document's account, so K trailer keywords each
+// followed by a long dictionary pay K times.
+func scanTrailers(b []byte, m *parseMeter) []Dict {
 	var out []Dict
 	for i := len(b); i > 0; {
 		j := bytes.LastIndex(b[:i], []byte("trailer"))
@@ -327,8 +336,11 @@ func scanTrailers(b []byte) []Dict {
 			break
 		}
 		i = j
-		o, _, err := ParseObject(b[j+len("trailer"):])
+		o, _, err := parseObjectWith(b[j+len("trailer"):], m)
 		if err != nil {
+			if errors.Is(err, ErrOverBudget) {
+				break
+			}
 			continue
 		}
 		if tr, ok := ToDict(o); ok {

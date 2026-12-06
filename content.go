@@ -124,14 +124,42 @@ type ContentScanner struct {
 	// at is where the operands waiting for an operator began, so that an
 	// operation can say which bytes of the stream it is. -1 means none are
 	// waiting and the operator's own position is the start.
-	at  int
-	err error
+	at     int
+	err    error
+	budget DecodeBudget
+	// opm accounts for what the operation being read has built so far (its
+	// operands and an inline image's dictionary); lastCost is what the last
+	// operation emitted cost.
+	opm      *parseMeter
+	lastCost int64
 }
+
+// maxOperationCost bounds what the operands of ONE operation may retain: a
+// TJ array of a million numbers is 60 MB of objects from 2 MB of text, and the
+// operands wait for an operator that may never come. Real operands are a few
+// hundred bytes; the largest legitimate ones (a long TJ) are a few hundred KB.
+const maxOperationCost = 32 << 20
+
+// costOperation is what one Operation holds besides its operands (the struct,
+// the operator string, its slot); opsParseFactor bounds the whole list at that
+// many times the decode ceiling.
+const (
+	costOperation  = 160
+	opsParseFactor = 16
+)
 
 // NewContentScanner reads operations from a decoded content stream.
 func NewContentScanner(data []byte) *ContentScanner {
-	return &ContentScanner{lex: lexer{buf: data}, at: -1}
+	//budgetgate:ok one meter per scanner, made once and reset per operation: operands are released at each operator, and the list a caller keeps is bounded by OperationsBudget
+	m := newParseMeter(maxOperationCost, nil)
+	return &ContentScanner{lex: newLexer(data, 0, m), opm: m, at: -1}
 }
+
+// SetDecodeBudget sets the budget under which the scanner decodes inline images
+// while it looks for where they end (see [DecodeBudget]). The trial decodes of
+// all the candidate EI keywords of one image share the budget's Limit, and each
+// is charged to its hook. [Document.PageOperations] installs the document's.
+func (s *ContentScanner) SetDecodeBudget(b DecodeBudget) { s.budget = b }
 
 // Err reports the first malformed token the scan stepped over, if any.
 func (s *ContentScanner) Err() error { return s.err }
@@ -142,7 +170,10 @@ func (s *ContentScanner) Next() (Operation, bool) {
 		t, err := s.lex.next()
 		if err != nil {
 			s.note(err)
-			// Step over the byte that would not parse and carry on.
+			// Step over the byte that would not parse and carry on. A refused
+			// account is sticky and answers next() before any work, so stepping
+			// to the end of the stream costs one comparison per byte, not a
+			// scan: no special case is needed to stop the quadratic walk.
 			if s.lex.pos < len(s.lex.buf) {
 				s.lex.pos++
 				continue
@@ -233,6 +264,8 @@ func (s *ContentScanner) emit(op string, img *InlineImage, opPos int) Operation 
 		Start: start, End: s.lex.pos,
 	}
 	s.pending, s.at = nil, -1
+	s.lastCost = maxOperationCost - s.opm.left
+	s.opm.left, s.opm.pending, s.opm.refused = maxOperationCost, 0, nil
 	return out
 }
 
@@ -273,7 +306,7 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 		s.lex.pos++
 	}
 	start := s.lex.pos
-	end, err := inlineImageEnd(s.lex.buf, start, d)
+	end, err := inlineImageEndBudget(s.lex.buf, start, d, s.budget)
 	if err != nil {
 		return nil, err
 	}
@@ -292,12 +325,29 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 // Operations tokenises a whole content stream. The error it returns describes
 // what did not parse; the operations it returns are still worth having.
 func Operations(data []byte) ([]Operation, error) {
+	return OperationsBudget(data, DecodeBudget{})
+}
+
+// OperationsBudget is [Operations] with the decoding of inline images charged to
+// b.
+func OperationsBudget(data []byte, b DecodeBudget) ([]Operation, error) {
 	s := NewContentScanner(data)
+	s.budget = b
 	var out []Operation
+	// The operations are all kept, so what they retain is bounded by the
+	// budget's ceiling: their operands, plus the slot each takes in the list.
+	// Streaming through Next retains one operation at a time and is not
+	// bounded here. The hook is not called: it counts decoded bytes.
+	left := opsParseFactor * b.limit()
 	for {
 		op, ok := s.Next()
 		if !ok {
 			return out, s.Err()
+		}
+		cost := s.lastCost + costOperation
+		left -= cost
+		if left < 0 {
+			return out, fmt.Errorf("reader: parsed operations exceed their budget: %w", ErrOverBudget)
 		}
 		out = append(out, op)
 	}
@@ -408,6 +458,6 @@ func (d *Document) PageOperations(i int) ([]Operation, error) {
 	if err != nil {
 		return nil, err
 	}
-	ops, _ := Operations(data)
+	ops, _ := OperationsBudget(data, d.budget)
 	return ops, nil
 }

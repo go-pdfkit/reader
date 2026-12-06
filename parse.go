@@ -2,23 +2,136 @@ package reader
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 )
 
 // A parser turns the token stream into objects. resolve is consulted only for
 // a stream's /Length, which files are allowed to store indirectly.
 type parser struct {
-	lex     lexer
+	lex     lexer // carries the account: parser.spend draws from lex.m
 	resolve Resolver
+	depth   int // arrays and dictionaries currently open
 }
+
+// Upper estimates, in bytes, of what the parser retains for each kind of
+// object. They are deliberately above the measured figures (an interface
+// word, its boxed value, a slice's doubling slack, a map bucket) so that a
+// charge is never less than what is held.
+const (
+	costScalar    = 32 // an object in an interface, boxed
+	costSlot      = 32 // an array element's slot, with append's slack
+	costArrayBase = 48
+	costDictBase  = 64
+	costDictEntry = 96 // a map entry, before the key's own bytes
+
+	parseChargeChunk = 64 << 10
+)
+
+// A parseMeter bounds and accounts for what one run of parsing retains. The
+// parser charges BEFORE it builds each node, so a hostile stream is refused
+// while it is being read, not after the graph exists. Nil means unmetered,
+// which no longer exists: every lexer carries one, and the public entries take
+// a default account.
+type parseMeter struct {
+	left    int64
+	charge  func(int64) error
+	pending int64
+	// refused is set by the first refusal and stays: an account that has said
+	// no says no to every later request BEFORE any work is done for it. Without
+	// that, a caller that swallows the error (the rebuild's `o, _ := d.Get`) goes
+	// on asking, and each ask scans its object in full before being refused —
+	// the walk the account exists to stop, merely starting later.
+	refused error
+	// asked counts the requests made of an account after it refused: the work a
+	// caller did for a refusal it had not heard. A parser that stops at the first
+	// refusal leaves it at zero; a test reads it to tell a check that was made
+	// from one the account's own memory made harmless.
+	asked int
+}
+
+// errParsedOverBudget is one value, not one per refusal: a scanner that steps
+// over a refused operand and meets a million more would otherwise allocate an
+// error for each.
+var errParsedOverBudget = fmt.Errorf("reader: parsed objects exceed their budget: %w", ErrOverBudget)
+
+func newParseMeter(limit int64, charge func(int64) error) *parseMeter {
+	return &parseMeter{left: limit, charge: charge}
+}
+
+// spend accounts for n bytes about to be retained. The hook is called in
+// chunks, so a refusal can overshoot by at most one chunk of nodes.
+func (m *parseMeter) spend(n int64) error {
+	if m.refused != nil {
+		m.asked++
+		return m.refused
+	}
+	// A refused charge leaves the balance as it was: what was refused is not
+	// retained. The refusal itself is remembered (see refused).
+	m.left -= n
+	if m.left < 0 {
+		m.left += n
+		m.refused = errParsedOverBudget
+		return m.refused
+	}
+	m.pending += n
+	if m.pending >= parseChargeChunk {
+		return m.flush()
+	}
+	return nil
+}
+
+// flush hands what has not been charged yet to the hook.
+func (m *parseMeter) flush() error {
+	if m.refused != nil {
+		return m.refused
+	}
+	n := m.pending
+	m.pending = 0
+	if m.charge != nil && n > 0 {
+		if err := m.charge(n); err != nil {
+			m.refused = fmt.Errorf("%w: %w", ErrOverBudget, err)
+			return m.refused
+		}
+	}
+	return nil
+}
+
+func (p *parser) spend(n int64) error { return p.lex.m.spend(n) }
+
+// publicParseLimit is the account a call to [ParseObject] or
+// [ParseIndirectObject] gets when it is not made on behalf of a Document: what
+// one such call may scan and build, together. A Document's own parses draw on
+// the Document's account instead. It is linear in the input: no node costs more
+// than 128 bytes per byte of text that makes it, so a legitimate parse never
+// meets it, and a hostile one cannot build more than 128 times its input.
+func publicParseLimit(b []byte) int64 { return 128*int64(len(b)) + 4<<10 }
+
+// maxParseDepth bounds how deeply arrays and dictionaries may nest. The
+// parser recurses once per level, and a Go stack overflow is a fatal error no
+// recover can catch, so the bound lives in the parser itself and every entry
+// point (ParseObject, object streams, xref, the content scanner) inherits it.
+// Real files nest a handful of levels; the ISO 32000-1 Annex C limit is 32.
+const maxParseDepth = 256
 
 // ParseObject parses a single direct object from the start of b and reports how
 // many bytes it consumed.
 func ParseObject(b []byte) (Object, int, error) {
-	p := &parser{lex: lexer{buf: b}}
+	return parseObjectWith(b, newParseMeter(publicParseLimit(b), nil)) //budgetgate:ok the public entry's own small account, one per call
+}
+
+// parseObjectWith is ParseObject drawing from the given account.
+func parseObjectWith(b []byte, m *parseMeter) (Object, int, error) {
+	p := &parser{lex: newLexer(b, 0, m)}
 	o, err := p.parseObject()
 	if err != nil {
 		return nil, 0, err
+	}
+	// A lookahead (the "N G R" of a reference) steps over a refusal as it would
+	// over a token that is not there; the account remembers it, and a parse
+	// that ran on an account that refused is not a success.
+	if m.refused != nil {
+		return nil, 0, m.refused
 	}
 	return o, p.lex.pos, nil
 }
@@ -28,7 +141,12 @@ func ParseObject(b []byte) (Object, int, error) {
 // A stream's /Length may be an indirect reference; resolve supplies it, and a
 // nil or unhelpful resolve falls back to scanning for the endstream keyword.
 func ParseIndirectObject(b []byte, resolve Resolver) (Ref, Object, int, error) {
-	p := &parser{lex: lexer{buf: b}, resolve: resolve}
+	return parseIndirectWith(b, resolve, newParseMeter(publicParseLimit(b), nil)) //budgetgate:ok the public entry's own small account, one per call
+}
+
+// parseIndirectWith is ParseIndirectObject drawing from the given account.
+func parseIndirectWith(b []byte, resolve Resolver, m *parseMeter) (Ref, Object, int, error) {
+	p := &parser{lex: newLexer(b, 0, m), resolve: resolve}
 	num, err := p.expectUint("object number")
 	if err != nil {
 		return Ref{}, nil, 0, err
@@ -55,6 +173,12 @@ func ParseIndirectObject(b []byte, resolve Resolver) (Ref, Object, int, error) {
 		return ref, nil, 0, err
 	}
 	p.accept("endobj")
+	// accept, maybeStream's keyword probe and the reference lookahead all step
+	// over a refusal as over a token that is not there; the account remembers
+	// it, and an object read on an account that refused is not a success.
+	if m.refused != nil {
+		return ref, nil, 0, m.refused
+	}
 	return ref, obj, p.lex.pos, nil
 }
 
@@ -125,6 +249,9 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 		i++
 	}
 	start := i
+	if err := p.spend(costDictBase); err != nil { // the Stream node
+		return nil, err
+	}
 	if n, ok := p.streamLength(d); ok && start+n <= len(b) {
 		if end := endstreamAt(b, start+n); end >= 0 {
 			p.lex.pos = end
@@ -132,6 +259,16 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 		}
 	}
 	j := bytes.Index(b[start:], []byte("endstream"))
+	// The search reads every byte up to the keyword, or to the end of the
+	// buffer when there is none: that is a scan like any other and is charged
+	// like one, so K objects each searching to the end of the file pay K times.
+	scanned := int64(len(b) - start)
+	if j >= 0 {
+		scanned = int64(j) + int64(len("endstream"))
+	}
+	if err := p.spend(scanned); err != nil {
+		return nil, err
+	}
 	if j < 0 {
 		return nil, &SyntaxError{kwPos, "unterminated stream"}
 	}
@@ -188,25 +325,54 @@ func (p *parser) parseFrom(t token) (Object, error) {
 	case tokEOF:
 		return nil, &SyntaxError{t.pos, "unexpected end of input"}
 	case tokInteger:
+		if err := p.spend(costScalar); err != nil {
+			return nil, err
+		}
 		return p.maybeRef(t)
 	case tokReal:
+		if err := p.spend(costScalar); err != nil {
+			return nil, err
+		}
 		return Real(t.f), nil
 	case tokString:
+		if err := p.spend(costScalar + int64(len(t.text))); err != nil {
+			return nil, err
+		}
 		return String(t.text), nil
 	case tokName:
+		if err := p.spend(costScalar + int64(len(t.text))); err != nil {
+			return nil, err
+		}
 		return Name(t.text), nil
-	case tokArrayOpen:
-		return p.parseArray()
-	case tokDictOpen:
-		return p.parseDict()
+	case tokArrayOpen, tokDictOpen:
+		if p.depth >= maxParseDepth {
+			return nil, &SyntaxError{t.pos, "objects nested too deeply"}
+		}
+		base := int64(costArrayBase)
+		if t.kind == tokDictOpen {
+			base = costDictBase
+		}
+		if err := p.spend(base); err != nil {
+			return nil, err
+		}
+		p.depth++
+		var o Object
+		var err error
+		if t.kind == tokArrayOpen {
+			o, err = p.parseArray()
+		} else {
+			o, err = p.parseDict()
+		}
+		p.depth--
+		return o, err
 	case tokKeyword:
 		switch string(t.text) {
 		case "true":
-			return Bool(true), nil
+			return Bool(true), p.spend(costScalar)
 		case "false":
-			return Bool(false), nil
+			return Bool(false), p.spend(costScalar)
 		case "null":
-			return Null{}, nil
+			return Null{}, p.spend(costScalar)
 		}
 		return nil, &SyntaxError{t.pos, "unexpected keyword " + strconv.Quote(string(t.text))}
 	}
@@ -242,6 +408,9 @@ func (p *parser) parseArray() (Object, error) {
 		case tokEOF:
 			return nil, &SyntaxError{t.pos, "unterminated array"}
 		}
+		if err := p.spend(costSlot); err != nil {
+			return nil, err
+		}
 		o, err := p.parseFrom(t)
 		if err != nil {
 			return nil, err
@@ -266,6 +435,9 @@ func (p *parser) parseDict() (Object, error) {
 		case tokName:
 		default:
 			return nil, &SyntaxError{t.pos, "dictionary key is a " + t.kind.describe() + ", not a name"}
+		}
+		if err := p.spend(costDictEntry + int64(len(t.text))); err != nil {
+			return nil, err
 		}
 		v, err := p.parseObject()
 		if err != nil {
