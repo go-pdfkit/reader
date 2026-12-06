@@ -64,8 +64,22 @@ func (d *Document) account() *parseMeter {
 // (so that a small decode ceiling does not make the file unreadable), plus a
 // 4 KiB floor.
 func (d *Document) allowance(b DecodeBudget) int64 {
-	return objStmParseFactor*b.limit() + 4*int64(len(d.buf)) + 4<<10
+	work := objStmParseFactor * b.limit()
+	// The work the account allows is also bounded by the FILE: an 87 KB file
+	// of unterminated "N 0 obj(" was charged 705 MB (7.3 s) under a ceiling
+	// that knew only the decode limit. A legitimate file parses to at most
+	// ~100 charged bytes per file byte (a flate object stream at 10:1, a node
+	// costing <= 10 bytes per text byte); fileWorkFactor leaves 2.5x on that.
+	if f := fileWorkFactor*int64(len(d.buf)) + fileWorkFloor; f < work {
+		work = f
+	}
+	return work + 4*int64(len(d.buf)) + 4<<10
 }
+
+const (
+	fileWorkFactor = 256     // charged bytes allowed per byte of file
+	fileWorkFloor  = 4 << 20 // so that a small file may still be read whole
+)
 
 // parseIndirect parses the plain object at the start of b on the document's
 // account and hands what was not yet reported to the hook.
@@ -199,6 +213,16 @@ func (d *Document) GetDict(from Dict, key Name) (Dict, bool) {
 	return ToDict(o)
 }
 
+// maxLoadDepth bounds how many objects may be loading at once, each inside
+// the parse of the previous (a /Length that is a reference to a stream whose
+// /Length is a reference...). Real files nest 1 or 2 deep.
+const maxLoadDepth = 64
+
+// ErrNestingTooDeep is returned by [Document.Get] when loading an object
+// needs more than 64 other objects loaded first. It wraps [ErrOverBudget], so
+// no repair is attempted for it.
+var ErrNestingTooDeep = fmt.Errorf("reader: objects load inside one another more than %d deep: %w", maxLoadDepth, ErrOverBudget)
+
 // Get returns the object an indirect reference names, or [Null] when the file
 // does not define it.
 func (d *Document) Get(ref Ref) (Object, error) {
@@ -213,6 +237,12 @@ func (d *Document) Get(ref Ref) (Object, error) {
 		// An object stream whose own /Length or /Filter points back at an
 		// object inside itself would otherwise recurse forever.
 		return Null{}, nil
+	}
+	if len(d.loading) >= maxLoadDepth {
+		// A stream whose /Length is the next stream, whose /Length is the
+		// next, loads one object per link inside the previous one's parse.
+		// d.loading stops cycles, not chains: this bounds the Go stack.
+		return nil, ErrNestingTooDeep
 	}
 	d.loading[ref.Num] = true
 	defer delete(d.loading, ref.Num)

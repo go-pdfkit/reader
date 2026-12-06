@@ -33,7 +33,36 @@ const calibrationReference = 40 * time.Millisecond
 // The factor is never below 1, so a noisy fast machine keeps the full two
 // minutes, and a real hang is still caught: the deadline stays a multiple of the
 // measured speed, and go test's own timeout bounds it from above.
+//
+// One sample is at the mercy of a scheduling hiccup (a pause read as a slow
+// machine stretches every wall bound), so calibrate takes the MINIMUM of
+// calibrationSamples runs, and caps the factor at maxSlowdown (an emulator is
+// about 10x; a larger reading is noise, and an uncapped factor would let a real
+// hang or a real regression hide behind it). TestMain logs both the raw and
+// the capped factor.
+const (
+	calibrationSamples = 5
+	maxSlowdown        = 20.0
+)
+
 func calibrate() (slowdown float64, d time.Duration) {
+	d = calibrateOnce()
+	for i := 1; i < calibrationSamples; i++ {
+		if s := calibrateOnce(); s < d {
+			d = s
+		}
+	}
+	slowdown = float64(d) / float64(calibrationReference)
+	if slowdown < 1 {
+		slowdown = 1
+	}
+	if slowdown > maxSlowdown {
+		slowdown = maxSlowdown
+	}
+	return slowdown, d
+}
+
+func calibrateOnce() time.Duration {
 	start := time.Now()
 	sum := 0
 	for r := 0; r < 20; r++ {
@@ -51,15 +80,11 @@ func calibrate() (slowdown float64, d time.Duration) {
 		}
 		sum += len(b)
 	}
-	d = time.Since(start)
+	d := time.Since(start)
 	if sum == 0 {
 		panic("unreachable")
 	}
-	slowdown = float64(d) / float64(calibrationReference)
-	if slowdown < 1 {
-		slowdown = 1
-	}
-	return slowdown, d
+	return d
 }
 
 // suiteSlowdown is calibrate()'s factor for this run; the oracle scales its
@@ -73,7 +98,7 @@ func TestMain(m *testing.M) {
 		suiteSlowdown = slow
 		limit := time.Duration(float64(suiteDeadline) * slow)
 		// Printed on purpose: a deadline that moved must be visible in the log.
-		fmt.Fprintf(os.Stderr, "reader tests: calibration %v (%.1fx the reference), watchdog %v\n", took, slow, limit.Round(time.Second))
+		fmt.Fprintf(os.Stderr, "reader tests: calibration %v (raw %.1fx the reference, used %.1fx, cap %.0fx), watchdog %v\n", took, float64(took)/float64(calibrationReference), slow, maxSlowdown, limit.Round(time.Second))
 		// All goroutines, so that the panic names the test that is stuck.
 		debug.SetTraceback("all")
 		time.AfterFunc(limit, func() {
