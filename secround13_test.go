@@ -66,6 +66,28 @@ func TestR13SignatureNamesAreCharged(t *testing.T) {
 	}
 }
 
+// Leaves WITHOUT a /T of their own still copy the inherited name into the
+// de-duplication key, so that copy is charged too.
+func TestR13SignatureKeysAreCharged(t *testing.T) {
+	var f bytes.Buffer
+	f.WriteString("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[8 0 R]>>>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n")
+	f.WriteString("8 0 obj<</T(" + strings.Repeat("A", 100_000) + ")/Kids[")
+	f.WriteString(strings.Repeat("<</FT/Sig/V 9 0 R>>", 2000))
+	f.WriteString("]>>endobj\n9 0 obj<<>>endobj\ntrailer<</Root 1 0 R>>\n")
+	d, err := Open(f.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var err2 error
+	alloc := heapGrowth(func() { _, err2 = d.Signatures() })
+	if !errors.Is(err2, ErrOverBudget) {
+		t.Fatalf("%v, want a refusal by the account", err2)
+	}
+	if limit := 300 * int64(f.Len()); alloc > limit {
+		t.Fatalf("allocated %d B for a %d B file (limit %d)", alloc, f.Len(), limit)
+	}
+}
+
 // r13SharedReach: p pages, each naming ONE shared /Resources array of m
 // references to tiny objects. Every page's reach is m+1 objects.
 func r13SharedReach(p, m int) []byte {
@@ -111,6 +133,35 @@ func TestR13PartitionIsChargedPerPage(t *testing.T) {
 	// A small shared document still partitions.
 	if _, err := mustOpen(t, r13SharedReach(20, 20)).Partition(); err != nil {
 		t.Fatalf("a small document: %v", err)
+	}
+}
+
+// Measuring hint-table spans is drawn from the account: overlapping spans make
+// the sum of the counts independent of the file.
+func TestR13SpanLengthIsCharged(t *testing.T) {
+	build := func() (*Document, *Linearization) {
+		d := bareDoc(nil, nil, nil)
+		d.buf = []byte("%PDF-1.7\n1 0 obj\n<< >>\nendobj\n")
+		d.xref[1] = xrefEntry{kind: 'n', offset: 9}
+		d.xref[2] = xrefEntry{kind: 'n', offset: 9}
+		return d, &Linearization{FirstPageObject: 1}
+	}
+	// Nothing left: refused at the first object.
+	d, lin := build()
+	d.account().left = 0
+	if _, _, err := spanLength(d.buf, d, lin, 1, 2); !errors.Is(err, ErrOverBudget) {
+		t.Errorf("an empty account: %v, want a refusal", err)
+	}
+	// Enough for the step but not for the bytes it measured.
+	d, lin = build()
+	d.account().left = costPartitionEntry
+	if _, _, err := spanLength(d.buf, d, lin, 1, 1); !errors.Is(err, ErrOverBudget) {
+		t.Errorf("an account that cannot pay for the bytes: %v, want a refusal", err)
+	}
+	// And an honest span still measures.
+	d, lin = build()
+	if _, ok, err := spanLength(d.buf, d, lin, 1, 2); err != nil || !ok {
+		t.Errorf("an honest span: ok=%v err=%v", ok, err)
 	}
 }
 

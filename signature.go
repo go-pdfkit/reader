@@ -366,7 +366,7 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	return nil
 }
 
-// spendName charges n bytes of field-name text against maxFieldNameBytes.
+// spendName charges n bytes of field-name text against the walk's own bound.
 func (w *sigWalk) spendName(n int) error {
 	// Names get a bound of their own, in proportion to the FILE (a name is built
 	// from text the file holds, so honest forms need a small multiple of it),

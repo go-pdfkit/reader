@@ -263,9 +263,8 @@ func (d *Document) Partition() (*Partition, error) {
 	// its reach, and lists the shared objects it needs. A file that names one
 	// big shared array from every page costs 590 KB → 1.8 GB, 6.7 s. What is
 	// kept is charged here, page by page, and the walk stops at the bound.
-	if err := d.account().spend(costPartitionEntry * int64(len(firstReach))); err != nil {
-		return nil, err
-	}
+	// The first page's reach is charged with the second's, in the same step.
+	kept := len(firstReach)
 	for i, ref := range pages[1:] {
 		reach, err := d.reachFromPage(ref, boundary)
 		if err != nil {
@@ -273,9 +272,10 @@ func (d *Document) Partition() (*Partition, error) {
 		}
 		// Charged AFTER the page's walk (one walk is bounded by the objects the
 		// file has) and BEFORE the next: the total is what the account allows.
-		if err := d.account().spend(costPartitionEntry * int64(len(reach))); err != nil {
+		if err := d.account().spend(costPartitionEntry * int64(kept+len(reach))); err != nil {
 			return nil, err
 		}
+		kept = 0
 		reaches[i+1] = reach
 		// The page's own object is private to it by definition.
 		if _, placed := of[ref.Num]; !placed || of[ref.Num] == PartOther {
