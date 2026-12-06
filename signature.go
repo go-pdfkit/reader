@@ -253,6 +253,8 @@ type sigWalk struct {
 	// decoded so far, against maxGapBytes.
 	gaps     map[[4]int64]*gapRead
 	gapBytes int
+	// nameBytes is the text of every qualified name and key built so far.
+	nameBytes int64
 }
 
 // maxGapBytes bounds the bytes all the gaps of one document decode to together.
@@ -304,6 +306,12 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	}
 	name := prefix
 	if t, ok := TextString(w.resolved(dict.Get("T"))); ok && t != "" {
+		// ⛔ A qualified name is a COPY of its parent's, once per leaf: a 100 KB
+		// parent /T with 2000 leaves is 200 MB from a 200 KB file. Every string
+		// made here is charged, against one bound for the whole walk.
+		if err := w.spendName(len(name) + 1 + len(t)); err != nil {
+			return err
+		}
 		if name != "" {
 			name += "."
 		}
@@ -334,6 +342,10 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	// A field with several widget annotations as /Kids reaches its one /V once
 	// per widget; it is one signature.
 	if r, isRef := v.(Ref); isRef {
+		// The key is another copy of the name, and it is kept.
+		if err := w.spendName(len(name) + 24); err != nil {
+			return err
+		}
 		key := name + "|" + r.String()
 		if w.emitted[key] {
 			return nil
@@ -352,6 +364,18 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	}
 	w.out = append(w.out, w.signature(name, sd, vh2))
 	return nil
+}
+
+// spendName charges n bytes of field-name text against maxFieldNameBytes.
+func (w *sigWalk) spendName(n int) error {
+	// Names get a bound of their own, in proportion to the FILE (a name is built
+	// from text the file holds, so honest forms need a small multiple of it),
+	// and every byte is also drawn from the document's account.
+	w.nameBytes += int64(n)
+	if w.nameBytes > 1<<20+4*int64(len(w.d.buf)) {
+		return fmt.Errorf("%w: the field names are longer than the file warrants", ErrOverBudget)
+	}
+	return w.d.account().spend(int64(n))
 }
 
 // resolved follows references; what cannot be followed is nil, which every To*
