@@ -54,6 +54,17 @@ func TestWriterBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("a spent writer keeps nothing more", func(t *testing.T) {
+		w := NewPackedWriter("")
+		w.SetBudget(200)
+		for i := 0; i < 1000; i++ {
+			w.Add(Dict{"K": String(strings.Repeat("x", 100))})
+		}
+		if len(w.pending) > 2 {
+			t.Fatalf("%d objects kept after the budget was gone", len(w.pending))
+		}
+	})
+
 	t.Run("a write inside its budget is untouched", func(t *testing.T) {
 		w := NewWriter("")
 		w.SetBudget(1 << 20)
