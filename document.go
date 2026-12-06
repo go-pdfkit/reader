@@ -47,10 +47,6 @@ type span struct{ start, end int }
 // key, with growth slack, from as little as nine bytes of file.
 const costXrefEntry = 96
 
-// Size reports how many bytes of file the document was read from: the unit an
-// output budget is scaled by (see [Writer.SetBudget]).
-func (d *Document) Size() int { return len(d.buf) }
-
 // account returns the document's single account, making it on first use from
 // the budget in force. Every parse a document makes — a plain object, an
 // object stream, a table, the rebuild's scans — draws from it, and so does
