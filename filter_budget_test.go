@@ -113,7 +113,7 @@ func TestFlateWhitespaceRetryIsBounded(t *testing.T) {
 	data := append(make([]byte, 4<<20), 0xff, 0xff, 0xff)
 	start := time.Now()
 	_, _ = flateDecodeLimit(data, 1<<20)
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > time.Duration(float64(2*time.Second)*suiteSlowdown) {
 		t.Fatalf("4 MiB of NULs took %v", d)
 	}
 }

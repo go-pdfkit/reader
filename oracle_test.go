@@ -93,7 +93,14 @@ func oracleCheck(tb testing.TB, what string, file []byte) {
 		tb.Errorf("%s (%d-byte file): allocated %d bytes, charged %d: more than %d*charged+%d = %d",
 			what, len(file), allocated, charged, oracleK, int64(oracleC), limit)
 	}
-	if limit := oracleNsPerByte*time.Duration(charged) + oracleWall; wall > limit {
+	// The wall-time bound is a bound on the work, so it is scaled by how much
+	// slower than native this run measured itself (main_test.go: calibrate).
+	// The allocation bound above is exact on every lane and is not scaled.
+	limit := time.Duration(float64(oracleNsPerByte*time.Duration(charged)+oracleWall) * suiteSlowdown)
+	if suiteSlowdown > 1.5 && testing.Verbose() {
+		tb.Logf("%s: wall bound scaled %.1fx for this machine's measured speed", what, suiteSlowdown)
+	}
+	if wall > limit {
 		tb.Errorf("%s (%d-byte file): took %v for %d bytes charged: more than %d ns/byte + %v = %v",
 			what, len(file), wall, charged, oracleNsPerByte, oracleWall, limit)
 	}
