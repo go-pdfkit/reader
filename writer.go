@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 )
@@ -135,13 +136,100 @@ func appendLiteralString(dst []byte, s []byte) []byte {
 	return append(dst, ')')
 }
 
+// nameByteEscaped says whether a byte of a name is written as #xx.
+func nameByteEscaped(c byte) bool { return !isRegular(c) || c == '#' || c < '!' || c > '~' }
+
+// objectSize is how many bytes [AppendObject] writes for o, worked out WITHOUT
+// building them, so that a writer under a budget can refuse an object before
+// the allocation rather than after it. ⛔ It must equal len(AppendObject(nil, o))
+// for every object; TestObjectSizeIsExact holds it to that.
+func objectSize(o Object) int64 {
+	switch v := o.(type) {
+	case Bool:
+		if v {
+			return 4
+		}
+		return 5
+	case Integer:
+		var b [24]byte
+		return int64(len(strconv.AppendInt(b[:0], int64(v), 10)))
+	case Real:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f == 0 {
+			return 1
+		}
+		var b [40]byte
+		return int64(len(strconv.AppendFloat(b[:0], f, 'f', -1, 64)))
+	case String:
+		if n := literalStringCost(v); n <= 2*len(v)+2 {
+			return int64(n)
+		}
+		return int64(2*len(v) + 2)
+	case Name:
+		return nameSize(v)
+	case Ref:
+		var b [24]byte
+		return int64(len(strconv.AppendInt(b[:0], int64(v.Num), 10))+
+			len(strconv.AppendInt(b[:0], int64(v.Gen), 10))) + 3
+	case Array:
+		n := int64(2)
+		for i, e := range v {
+			if i > 0 {
+				n++
+			}
+			n += objectSize(e)
+		}
+		return n
+	case Dict:
+		return dictSize(v, -1)
+	case *Stream:
+		return dictSize(v.Dict, len(v.Raw)) + 8 + int64(len(v.Raw)) + 10
+	}
+	return 4
+}
+
+// nameSize is the length of a name as appendName writes it.
+func nameSize(n Name) int64 {
+	size := int64(1)
+	for i := 0; i < len(n); i++ {
+		if nameByteEscaped(n[i]) {
+			size += 3
+		} else {
+			size++
+		}
+	}
+	return size
+}
+
+// dictSize is the length appendDict writes; a stream's dictionary has /Length
+// rewritten to the data it carries, which a length of 0 or more accounts for.
+func dictSize(d Dict, length int) int64 {
+	n := int64(4)
+	entries := 0
+	for k, v := range d {
+		if length >= 0 && k == "Length" {
+			continue
+		}
+		n += nameSize(k) + 1 + objectSize(v) + 1
+		entries++
+	}
+	if length >= 0 {
+		n += nameSize("Length") + 1 + objectSize(Integer(length)) + 1
+		entries++
+	}
+	if entries > 0 {
+		n--
+	}
+	return n
+}
+
 // appendName writes a name, escaping every byte that may not appear in one.
 func appendName(dst []byte, n Name) []byte {
 	dst = append(dst, '/')
 	const hex = "0123456789ABCDEF"
 	for i := 0; i < len(n); i++ {
 		c := n[i]
-		if !isRegular(c) || c == '#' || c < '!' || c > '~' {
+		if nameByteEscaped(c) {
 			dst = append(dst, '#', hex[c>>4], hex[c&15])
 			continue
 		}
@@ -195,6 +283,7 @@ type Writer struct {
 	seen    map[int]bool
 	next    int
 	copied  map[*Document]map[int]Ref
+	direct  map[directKey]*directCopy
 	err     error
 	pack    bool
 	encrypt *encrypter
@@ -260,6 +349,7 @@ func newWriter(version string, pack bool) *Writer {
 		seen:    map[int]bool{},
 		next:    1,
 		copied:  map[*Document]map[int]Ref{},
+		direct:  map[directKey]*directCopy{},
 		pack:    pack,
 	}
 	fmt.Fprintf(&w.buf, "%%PDF-%s\n", version)
@@ -335,16 +425,18 @@ func (w *Writer) compressStream(o Object) Object {
 // is noted, and the next Put (which sees Spent) stops the walk feeding it.
 func (w *Writer) chargePacked(o Object) {
 	if w.limited {
-		w.Spend(int64(len(AppendObject(nil, o))) + objectOverhead)
+		w.Spend(objectSize(o) + objectOverhead)
 	}
 }
 
-// emit writes an object and remembers where it went.
+// emit writes an object and remembers where it went. ⛔ What it weighs is
+// charged BEFORE the bytes are built: an object too big for what is left is
+// refused without ever being allocated.
 func (w *Writer) emit(ref Ref, o Object) {
-	body := AppendObject(nil, o)
-	if !w.Spend(int64(len(body)) + objectOverhead) {
+	if w.limited && !w.Spend(objectSize(o)+objectOverhead) {
 		return
 	}
+	body := AppendObject(nil, o)
 	w.offsets[ref.Num] = w.buf.Len()
 	fmt.Fprintf(&w.buf, "%d %d obj\n", ref.Num, ref.Gen)
 	w.buf.Write(body)
@@ -463,25 +555,108 @@ func (w *Writer) copyObject(d *Document, seen map[int]Ref, o Object, depth int) 
 		w.Put(to, w.copyObject(d, seen, src, depth+1))
 		return to
 	case Array:
+		var key directKey
+		if len(v) >= memoMin {
+			key = directKey{reflect.ValueOf(v).Pointer(), len(v)}
+			if m, ok := w.direct[key]; ok {
+				return w.shareDirect(m)
+			}
+		}
+		if !w.chargeCopy(copyNode + copySlot*int64(len(v))) {
+			return Null{}
+		}
 		out := make(Array, len(v))
 		for i, e := range v {
 			out[i] = w.copyObject(d, seen, e, depth+1)
 		}
+		if len(v) >= memoMin && w.chargeCopy(copyNode+copySlot*int64(len(v))) {
+			w.direct[key] = &directCopy{orig: v, copy: append(Array(nil), out...)}
+		}
 		return out
 	case Dict:
-		out := Dict{}
+		var key directKey
+		if len(v) >= memoMin {
+			key = directKey{reflect.ValueOf(v).Pointer(), len(v)}
+			if m, ok := w.direct[key]; ok {
+				return w.shareDirect(m)
+			}
+		}
+		if !w.chargeCopy(copyNode + copyEntry*int64(len(v))) {
+			return Null{}
+		}
+		out := make(Dict, len(v))
 		for k, e := range v {
 			out[k] = w.copyObject(d, seen, e, depth+1)
 		}
+		if len(v) >= memoMin && w.chargeCopy(copyNode+copyEntry*int64(len(v))) {
+			w.direct[key] = &directCopy{orig: v, copy: cloneDict(out)}
+		}
 		return out
 	case *Stream:
-		out := &Stream{Dict: Dict{}, Raw: v.Raw}
+		if !w.chargeCopy(copyNode + copyEntry*int64(len(v.Dict))) {
+			return Null{}
+		}
+		out := &Stream{Dict: make(Dict, len(v.Dict)), Raw: v.Raw}
 		for k, e := range v.Dict {
 			out.Dict[k] = w.copyObject(d, seen, e, depth+1)
 		}
 		return out
 	}
 	return o
+}
+
+// copyCharged is a variable only so that a test can take the charge away and
+// show that the bomb then goes through.
+var copyCharged = true
+
+// chargeCopy charges what a node about to be copied will occupy, and says
+// whether the copy may go on.
+func (w *Writer) chargeCopy(n int64) bool { return !copyCharged || w.Spend(n) }
+
+// What a copied node weighs against the budget, before it is allocated: a
+// container's header, an array slot, a dictionary entry (key, value, and the
+// map's own overhead).
+const (
+	copyNode  = 64
+	copySlot  = 16
+	copyEntry = 96
+	// memoMin is the size from which a direct container is remembered by
+	// identity; smaller ones are cheaper to copy than to track.
+	memoMin = 8
+)
+
+// A directKey names one direct container of a source document by where it
+// lives: the same slice or map reached again, from another page, is the same
+// key.
+type directKey struct {
+	p uintptr
+	n int
+}
+
+// A directCopy is what a big direct container became the first time it was
+// copied. orig keeps the source alive, so its address cannot be handed to
+// another object while the key is still in the table.
+type directCopy struct {
+	orig     Object
+	copy     Object
+	ref      Ref
+	promoted bool
+}
+
+// shareDirect answers a direct container that was copied before — by one page
+// and now by another — with a reference to ONE indirect object holding the copy.
+// ⛔ A file that names the same big direct dictionary or array from N pages
+// (an inherited /Resources, a shared /Annots) costs two copies, not N: the
+// first stays where it was put, the second becomes the shared object, and every
+// later one is a reference to it.
+func (w *Writer) shareDirect(m *directCopy) Object {
+	if !m.promoted {
+		m.promoted = true
+		m.ref = w.Reserve()
+		w.Put(m.ref, m.copy)
+		m.copy = nil
+	}
+	return m.ref
 }
 
 // maxCopyDepth bounds a copy, since a direct object may nest arbitrarily even
