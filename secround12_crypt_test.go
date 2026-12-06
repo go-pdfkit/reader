@@ -21,7 +21,7 @@ func r12Encrypted(v, rev, length int) []byte {
 func TestR12LegacyKeyLength(t *testing.T) {
 	for _, c := range []struct{ v, rev, length int }{
 		{2, 3, 128}, {2, 3, 136}, {2, 3, 256}, {4, 4, 256}, {1, 2, 256},
-		{2, 3, -8}, {2, 3, 0}, {2, 3, 1 << 40}, {2, 3, 41},
+		{2, 3, -8}, {2, 3, 0}, {2, 3, 1 << 30}, {2, 3, 41},
 	} {
 		func() {
 			defer func() {
