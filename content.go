@@ -440,6 +440,9 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 // being there, so the bytes it holds are not content: they are reported as
 // salvage, not handed over as if they could be tokenised.
 func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
+	if m := &d.content; contentMemoOn && m.s == s && m.limit == limit {
+		return m.dec
+	}
 	dec := d.DecodeStreamRecoveringLimit(s, limit)
 	if dec.Image != "" {
 		return Decoded{
@@ -449,7 +452,28 @@ func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
 			Cause:     fmt.Errorf("reader: a content stream is filtered as an image (/%s)", dec.Image),
 		}
 	}
+	if len(dec.Data) >= contentMemoMin {
+		d.content = contentMemo{s: s, limit: limit, dec: dec}
+	}
 	return dec
+}
+
+// contentMemoMin is the size from which a decoded content stream is remembered:
+// smaller ones cost less to decode again than to keep.
+const contentMemoMin = 64 << 10
+
+// contentMemoOn is false only in the test that shows the memo is what holds.
+var contentMemoOn = true
+
+// A contentMemo is the last large content stream that was decoded. Pages that
+// SHARE one stream (a /Contents several pages name) used to inflate it once per
+// page, whatever the file's size said about the cost; they now inflate it once.
+// The bytes are shared and must be treated as read-only, as every caller of
+// the page-content accessors already does.
+type contentMemo struct {
+	s     *Stream
+	limit int64
+	dec   Decoded
 }
 
 // PageOperations tokenises the i'th page's content stream, counting from one.
