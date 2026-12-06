@@ -65,6 +65,17 @@ func TestWriterBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("a document reports the size of its file", func(t *testing.T) {
+		file := []byte("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n")
+		d, err := Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Size() != len(file) {
+			t.Fatalf("Size = %d, want %d", d.Size(), len(file))
+		}
+	})
+
 	t.Run("a write inside its budget is untouched", func(t *testing.T) {
 		w := NewWriter("")
 		w.SetBudget(1 << 20)
