@@ -3,6 +3,7 @@ package reader
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -80,5 +81,86 @@ func TestSmallContentIsNotMemoised(t *testing.T) {
 	b, _ := doc.PageContentDecoded(2)
 	if &a.Data[0] == &b.Data[0] {
 		t.Error("a 1 KiB stream was kept")
+	}
+}
+
+// pagesUntilRefused reads pages in order and says how many were delivered
+// before the document refused, or -1 if none was refused.
+func pagesUntilRefused(t *testing.T, doc *Document, n int) int {
+	t.Helper()
+	for i := 1; i <= n; i++ {
+		if _, err := doc.PageContentDecoded(i); err != nil {
+			if !errors.Is(err, ErrOverBudget) {
+				t.Fatalf("page %d: %v, want ErrOverBudget", i, err)
+			}
+			return i - 1
+		}
+	}
+	return -1
+}
+
+// The memo is a speed-up and never the bound: every delivery of decoded
+// content is charged, memo hit or miss, one stream or an array, any size. The
+// bound is deliveryFactor*file + deliveryFloor.
+func TestEveryDeliveryIsCharged(t *testing.T) {
+	const pages = 400
+	cases := []struct {
+		name string
+		file []byte
+	}{
+		{"shared 1 MiB", sharedContentFile(pages, 1<<20)},
+		{"shared under the memo floor", sharedContentFile(pages, 60<<10)},
+		{"shared array", bytes.ReplaceAll(sharedContentFile(pages, 1<<20), []byte("/Contents 5 0 R"), []byte("/Contents[5 0 R 5 0 R]"))},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			doc, err := Open(c.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := pagesUntilRefused(t, doc, pages)
+			if got == -1 {
+				t.Fatalf("%d pages of decoded content were all delivered from a %d byte file", pages, len(c.file))
+			}
+			if got < 1 {
+				t.Fatalf("refused after %d pages: the bound is no use to a template shared by a few pages", got)
+			}
+		})
+	}
+}
+
+// Sabotage control: without the charge the same file is delivered whole.
+func TestDeliveryChargeControl(t *testing.T) {
+	doc, err := Open(sharedContentFile(400, 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliveryOn = false
+	defer func() { deliveryOn = true }()
+	if got := pagesUntilRefused(t, doc, 400); got != -1 {
+		t.Fatalf("refused at page %d with the charge off: the control measures nothing", got)
+	}
+}
+
+// A memo hit decodes nothing, so the budget's own hook hears of its bytes from
+// the delivery: a hook that refuses refuses the second page, not only the first.
+func TestMemoHitIsReportedToTheHook(t *testing.T) {
+	var charged int64
+	hook := func(n int64) error {
+		charged += n
+		if charged > 3<<19 { // 1.5 MiB: one 1 MiB decode and a half
+			return errors.New("hook: over")
+		}
+		return nil
+	}
+	doc, err := OpenWithOptions(sharedContentFile(3, 1<<20), WithDecodeBudget(DecodeBudget{Charge: hook}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doc.PageContentDecoded(1); err != nil {
+		t.Fatalf("the first page: %v", err)
+	}
+	if _, err := doc.PageContentDecoded(2); !errors.Is(err, ErrOverBudget) {
+		t.Fatalf("the memo hit of page 2 got %v, want ErrOverBudget from the hook", err)
 	}
 }

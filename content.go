@@ -398,7 +398,7 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 	}
 	switch v := o.(type) {
 	case *Stream:
-		return d.decodedContent(v, limit), nil
+		return d.decodedContent(v, limit)
 	case Array:
 		var out Decoded
 		for _, e := range v {
@@ -418,7 +418,10 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 			if !ok {
 				continue
 			}
-			part := d.decodedContent(s, left)
+			part, err := d.decodedContent(s, left)
+			if err != nil {
+				return Decoded{}, err
+			}
 			if part.Recovered && !out.Recovered {
 				out.Recovered, out.Cause, out.Filter = true, part.Cause, part.Filter
 				out.Undecoded = part.Undecoded
@@ -439,9 +442,18 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 // decodedContent decodes one content stream. An image filter has no business
 // being there, so the bytes it holds are not content: they are reported as
 // salvage, not handed over as if they could be tokenised.
-func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
+//
+// EVERY delivery is charged to the document, hit or miss, whatever its size:
+// the memo is a speed-up and never the bound. What a consumer does with the
+// bytes it is handed is proportional to them, so the bytes delivered are what
+// the document's work is bounded by (see [Document.deliveryCeiling]).
+func (d *Document) decodedContent(s *Stream, limit int64) (Decoded, error) {
 	if m := &d.content; contentMemoOn && m.s == s && m.limit == limit {
-		return m.dec
+		// A hit decodes nothing, so nothing was charged in flight: charge here.
+		if err := d.deliver(int64(len(m.dec.Data)), true); err != nil {
+			return Decoded{}, err
+		}
+		return m.dec, nil
 	}
 	dec := d.DecodeStreamRecoveringLimit(s, limit)
 	if dec.Image != "" {
@@ -450,12 +462,53 @@ func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
 			Recovered: true,
 			Filter:    dec.Image,
 			Cause:     fmt.Errorf("reader: a content stream is filtered as an image (/%s)", dec.Image),
-		}
+		}, nil
+	}
+	if err := d.deliver(int64(len(dec.Data)), false); err != nil {
+		return Decoded{}, err
 	}
 	if len(dec.Data) >= contentMemoMin {
 		d.content = contentMemo{s: s, limit: limit, dec: dec}
 	}
-	return dec
+	return dec, nil
+}
+
+// Delivery bound. The decoded content a document hands out, in all, may not
+// pass deliveryFactor times the file plus deliveryFloor. A legitimate file
+// compresses content about 10:1 and delivers each stream about once per page
+// (a shared template once per page that names it), so 32x leaves three times
+// that headroom; the floor lets a tiny file deliver a few pages' worth, and
+// stays far below what a 30 KB file can ask for by sharing one stream.
+const (
+	deliveryFactor = 32
+	deliveryFloor  = 8 << 20
+)
+
+// deliveryOn is false only in the test that shows the charge is what holds.
+var deliveryOn = true
+
+// deliveryCeiling is the most decoded content the document delivers.
+func (d *Document) deliveryCeiling() int64 {
+	return deliveryFactor*int64(len(d.buf)) + deliveryFloor
+}
+
+// deliver charges n delivered bytes before the consumer sees them. hook says
+// whether the budget's own hook has not yet heard of them (a memo hit; a decode
+// reported them to it in flight).
+func (d *Document) deliver(n int64, hook bool) error {
+	if !deliveryOn {
+		return nil
+	}
+	d.delivered += n
+	if d.delivered > d.deliveryCeiling() {
+		return fmt.Errorf("reader: the content delivered passes %d bytes for this file: %w", d.deliveryCeiling(), ErrOverBudget)
+	}
+	if hook && d.budget.Charge != nil && n > 0 {
+		if err := d.budget.Charge(n); err != nil {
+			return fmt.Errorf("%w: %w", ErrOverBudget, err)
+		}
+	}
+	return nil
 }
 
 // contentMemoMin is the size from which a decoded content stream is remembered:

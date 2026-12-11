@@ -39,6 +39,7 @@ type Document struct {
 	spans        []span      // the plain objects already read, by start offset, for a rebuilt file
 	xrefErr      error       // the account's refusal while entries were being recorded
 	content      contentMemo // the last large content stream decoded, for pages that share it
+	delivered    int64       // decoded content handed to consumers, hit or miss, against deliveryCeiling
 }
 
 // A span is the part of the file one plain object was read from.
