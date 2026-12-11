@@ -223,7 +223,11 @@ jobs:
             # emulator would break a lane that is correct as it stands.
             echo "running ${{ matrix.goarch }} natively"
           fi
-          GOARCH=${{ matrix.goarch }} go test $ex ./...
+          # -timeout: the suite takes 31 s natively and ten times that under
+          # qemu, which is go test's whole default ten minutes. TestMain's
+          # watchdog scales its own limit from a calibration loop and bounds a
+          # real hang; this is the outer bound.
+          GOARCH=${{ matrix.goarch }} go test -timeout 25m $ex ./...
 
   # Cross-compiling for darwin and windows is not running there. poppler and
   # pdfium are tested on both, so this is not new ground -- it is ground the

@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"math"
 )
 
@@ -16,6 +17,18 @@ import (
 // one whose data actually decodes is taken. That last step is what a scan
 // alone gets wrong, because compressed bytes do spell EI by accident.
 func inlineImageEnd(b []byte, start int, d Dict) (int, error) {
+	return inlineImageEndBudget(b, start, d, DecodeBudget{})
+}
+
+// inlineImageEndBudget is inlineImageEnd with its trial decodes charged to bud.
+//
+// Each candidate EI is tried by decoding the data before it, and a stream with
+// many EIs in it would decode (and discard) the same bomb once per candidate. So
+// the trials share ONE ceiling: the bytes every trial produces are summed, and
+// passing the budget aborts the search with [ErrOverBudget] instead of moving on
+// to the next candidate. Every trial also goes through bud.Charge, because the
+// work is real even though the output is thrown away.
+func inlineImageEndBudget(b []byte, start int, d Dict, bud DecodeBudget) (int, error) {
 	if n, ok := inlineImageDataLength(d); ok && start+n <= len(b) && eiFollows(b, start+n) {
 		return start + n, nil
 	}
@@ -28,13 +41,36 @@ func inlineImageEnd(b []byte, start int, d Dict) (int, error) {
 	want, haveWant := inlineSampleBytes(d)
 	// White-space before EI is how the keyword is meant to be written; a
 	// second pass allows for producers that run the data straight into it.
+	var spent int64
+	lim := bud.limit()
+	trial := DecodeBudget{Limit: lim, Charge: func(n int64) error {
+		spent += n
+		if spent > lim {
+			return errDecodedLimit(lim)
+		}
+		if bud.Charge != nil {
+			return bud.Charge(n)
+		}
+		return nil
+	}}
 	for _, needSpace := range []bool{true, false} {
 		for from := start; ; {
 			end, resume := nextEI(b, start, from, needSpace)
 			if end < 0 {
 				break
 			}
-			if inlineDataDecodes(expanded, b[start:end], want, haveWant) {
+			// The trial reads end-start input bytes whatever it produces: an empty
+			// trial is not free, and K candidates over W bytes cost K*W. The input
+			// is charged, so the search is bounded by the budget, not by the
+			// square of the content.
+			if err := trial.Charge(int64(end - start)); err != nil {
+				return 0, err
+			}
+			ok, err := inlineDataDecodesBudget(expanded, b[start:end], want, haveWant, trial)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
 				return end, nil
 			}
 			from = resume
@@ -80,21 +116,32 @@ func eiFollows(b []byte, i int) bool {
 // complaint, produce the number of samples the image says it has, and — for a
 // JPEG, which no filter here can check — begin and end where a JPEG does.
 func inlineDataDecodes(expanded Dict, data []byte, want int, haveWant bool) bool {
+	ok, _ := inlineDataDecodesBudget(expanded, data, want, haveWant, DecodeBudget{})
+	return ok
+}
+
+// inlineDataDecodesBudget decodes under bud, and a trial that passes the budget is not "a candidate
+// that did not decode": it is reported as an error, so the caller stops.
+func inlineDataDecodesBudget(expanded Dict, data []byte, want int, haveWant bool, bud DecodeBudget) (bool, error) {
 	if expanded.Get("Filter").Kind() == KindNull {
-		return true
+		return true, nil
 	}
-	out, img, err := Decode(expanded, data, nil)
-	if err != nil {
-		return false
+	r := DecodeRecoveringBudget(expanded, data, nil, bud)
+	if r.Recovered {
+		if errors.Is(r.Cause, ErrOverBudget) {
+			return false, r.Cause
+		}
+		return false, nil
 	}
+	out, img := r.Data, r.Image
 	if img == "DCTDecode" {
 		return len(out) > 4 && out[0] == 0xFF && out[1] == 0xD8 &&
-			out[len(out)-2] == 0xFF && out[len(out)-1] == 0xD9
+			out[len(out)-2] == 0xFF && out[len(out)-1] == 0xD9, nil
 	}
 	if img != "" {
-		return true
+		return true, nil
 	}
-	return !haveWant || len(out) == want
+	return !haveWant || len(out) == want, nil
 }
 
 // inlineComponents reports how many samples one pixel of an inline image has,

@@ -259,11 +259,23 @@ func (d *Document) Partition() (*Partition, error) {
 	// the first page reaches stays in part 6 however many other pages want
 	// it.
 	readers := map[int]int{}
+	// ⛔ THE PARTITION IS PAGES × SHARED OBJECTS BY ITS NATURE: every page keeps
+	// its reach, and lists the shared objects it needs. A file that names one
+	// big shared array from every page costs 590 KB → 1.8 GB, 6.7 s. What is
+	// kept is charged here, page by page, and the walk stops at the bound.
+	// The first page's reach is charged with the second's, in the same step.
+	kept := len(firstReach)
 	for i, ref := range pages[1:] {
 		reach, err := d.reachFromPage(ref, boundary)
 		if err != nil {
 			return nil, err
 		}
+		// Charged AFTER the page's walk (one walk is bounded by the objects the
+		// file has) and BEFORE the next: the total is what the account allows.
+		if err := d.account().spend(costPartitionEntry * int64(kept+len(reach))); err != nil {
+			return nil, err
+		}
+		kept = 0
 		reaches[i+1] = reach
 		// The page's own object is private to it by definition.
 		if _, placed := of[ref.Num]; !placed || of[ref.Num] == PartOther {
@@ -736,6 +748,10 @@ func (d *Document) reachFromTrailer() map[int]bool {
 	}
 	return d.reach(start, nil)
 }
+
+// costPartitionEntry is what one object in one page's reach holds: a map slot
+// and its key, then a slice element in the page's lists.
+const costPartitionEntry = 64
 
 // pageTreeBudget is gone for the same reason reach's is: see reach.
 

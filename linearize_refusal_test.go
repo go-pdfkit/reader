@@ -140,6 +140,19 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 		}
 	})
 
+	t.Run("the budget is spent", func(t *testing.T) {
+		// ⛔ Every page walks its own chain, so the walk draws on the document's
+		// budget; when it is gone the walk stops and the page keeps what it has.
+		d := bareDoc(nil, nil, map[int]Object{
+			2: Dict{"Type": Name("Pages"), "MediaBox": Array{Integer(9)}},
+		})
+		d.account().left = 0
+		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
+		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["MediaBox"]; has {
+			t.Error("a MediaBox was read after the budget was spent")
+		}
+	})
+
 	t.Run("the parent does not read", func(t *testing.T) {
 		// ⛔ DIFFERENT FROM "missing": an absent object resolves to null with
 		// no error, so the case above does NOT reach the walk's error branch.

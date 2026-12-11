@@ -940,6 +940,11 @@ func (d *Document) pushInherited(page Ref, o Object) Object {
 				break
 			}
 			seen[ref.Num] = true
+			// Every page walks its own chain: pages x depth steps, from a
+			// file whose depth and page count are both its own size.
+			if d.account().spend(costPartitionEntry) != nil {
+				break
+			}
 			parent, err := d.Get(ref)
 			if err != nil {
 				break

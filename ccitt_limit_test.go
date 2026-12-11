@@ -1,8 +1,8 @@
 package reader
 
 import (
+	"errors"
 	"runtime"
-	"strings"
 	"testing"
 )
 
@@ -32,7 +32,7 @@ func TestCCITTHonoursTheCallersLimitWhenRowsAreNamed(t *testing.T) {
 	var dec Decoded
 	n := allocated(func() { dec = DecodeRecoveringLimit(d, []byte{0, 0}, nil, 1000) })
 	if !dec.Recovered || dec.Cause == nil ||
-		!strings.Contains(dec.Cause.Error(), "past the decoded-size limit of 1000") {
+		!errors.Is(dec.Cause, ErrOverBudget) {
 		t.Fatalf("not refused for the limit: %+v", dec)
 	}
 	// Refused BEFORE allocating: the 32 MiB result and even the 64 KiB row of
@@ -52,7 +52,7 @@ func TestCCITTLimitIsAnExactByteBoundWhenRowsAreNamed(t *testing.T) {
 	}
 	// One column, 2^28 rows: inside the pixel budget, 2^28 bytes of output.
 	_, err := ccittDecodeLimit(nil, ccittParams{k: -1, columns: 1, rows: 1 << 28}, 1<<20)
-	if err == nil || !strings.Contains(err.Error(), "decoded-size limit") {
+	if err == nil || !errors.Is(err, ErrOverBudget) {
 		t.Errorf("rows*stride past the limit: %v", err)
 	}
 }
@@ -69,7 +69,7 @@ func TestCCITTLimitStopsAnEndlessFaxWhoseRowsAreNotNamed(t *testing.T) {
 
 	var err error
 	n := allocated(func() { _, err = ccittDecodeLimit(data, p, 100) })
-	if err == nil || !strings.Contains(err.Error(), "ran past the decoded-size limit of 100") {
+	if err == nil || !errors.Is(err, ErrOverBudget) {
 		t.Fatalf("an endless fax was not stopped by the limit: %v", err)
 	}
 	if n > 1<<14 {
