@@ -5,8 +5,61 @@ import (
 	"compress/zlib"
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 )
+
+// alternatingContentFile is n pages that alternate between two flate streams of
+// `decoded` spaces each: the memo holds one, so every page is a miss.
+func alternatingContentFile(n, decoded int) []byte {
+	var z bytes.Buffer
+	zw := zlib.NewWriter(&z)
+	_, _ = zw.Write(bytes.Repeat([]byte(" "), decoded))
+	_ = zw.Close()
+	var f bytes.Buffer
+	f.WriteString("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n")
+	fmt.Fprintf(&f, "2 0 obj<</Type/Pages/Count %d/MediaBox[0 0 9 9]/Kids[", n)
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&f, "%d 0 R ", 1000+i)
+	}
+	f.WriteString("]>>endobj\n")
+	for _, num := range []int{5, 6} {
+		fmt.Fprintf(&f, "%d 0 obj<</Filter/FlateDecode/Length %d>>stream\n", num, z.Len())
+		f.Write(z.Bytes())
+		f.WriteString("\nendstream endobj\n")
+	}
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&f, "%d 0 obj<</Type/Page/Parent 2 0 R/Contents %d 0 R>>endobj\n", 1000+i, 5+i%2)
+	}
+	f.WriteString("trailer<</Root 1 0 R>>\n")
+	return f.Bytes()
+}
+
+// Once the document is over its delivery ceiling it decodes nothing more: with
+// the memo thrashed by two alternating streams, every page after the refusal
+// used to cost a whole inflate before it was refused.
+func TestRefusedDocumentDecodesNothingMore(t *testing.T) {
+	const pages = 300
+	doc, err := Open(alternatingContentFile(pages, 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := pagesUntilRefused(t, doc, pages)
+	for i := got + 1; i <= pages; i++ {
+		if _, err := doc.PageContentDecoded(i); !errors.Is(err, ErrOverBudget) {
+			t.Fatalf("page %d after the refusal: %v", i, err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got < 1 {
+		t.Fatalf("refused after %d pages", got)
+	}
+	if spent := after.TotalAlloc - before.TotalAlloc; spent > 64<<20 {
+		t.Errorf("%d pages allocated %d bytes: a refused document went on decoding", pages, spent)
+	}
+}
 
 // sharedContentFile is n pages that all name ONE flate content stream that
 // inflates to `decoded` spaces.

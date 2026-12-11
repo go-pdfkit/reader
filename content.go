@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 )
 
@@ -455,6 +456,18 @@ func (d *Document) decodedContent(s *Stream, limit int64) (Decoded, error) {
 		}
 		return m.dec, nil
 	}
+	// What may still be delivered bounds the decode itself: a refused document
+	// decodes nothing more, and the one that crosses the ceiling is cut one byte
+	// past it, so no miss costs more than what is left.
+	asked, left := limit, d.deliveryCeiling()-d.delivered
+	if deliveryOn {
+		if left < 1 {
+			return Decoded{}, d.deliveryRefusal()
+		}
+		if left+1 < limit {
+			limit = left + 1
+		}
+	}
 	dec := d.DecodeStreamRecoveringLimit(s, limit)
 	if dec.Image != "" {
 		return Decoded{
@@ -464,11 +477,16 @@ func (d *Document) decodedContent(s *Stream, limit int64) (Decoded, error) {
 			Cause:     fmt.Errorf("reader: a content stream is filtered as an image (/%s)", dec.Image),
 		}, nil
 	}
+	if limit < asked && dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) {
+		// Cut by what was left, not by what the caller asked: the ceiling's refusal.
+		d.delivered = d.deliveryCeiling() + 1
+		return Decoded{}, d.deliveryRefusal()
+	}
 	if err := d.deliver(int64(len(dec.Data)), false); err != nil {
 		return Decoded{}, err
 	}
 	if len(dec.Data) >= contentMemoMin {
-		d.content = contentMemo{s: s, limit: limit, dec: dec}
+		d.content = contentMemo{s: s, limit: asked, dec: dec}
 	}
 	return dec, nil
 }
@@ -492,6 +510,11 @@ func (d *Document) deliveryCeiling() int64 {
 	return deliveryFactor*int64(len(d.buf)) + deliveryFloor
 }
 
+// deliveryRefusal is the one error a document over its delivery ceiling gives.
+func (d *Document) deliveryRefusal() error {
+	return fmt.Errorf("reader: the content delivered passes %d bytes for this file: %w", d.deliveryCeiling(), ErrOverBudget)
+}
+
 // deliver charges n delivered bytes before the consumer sees them. hook says
 // whether the budget's own hook has not yet heard of them (a memo hit; a decode
 // reported them to it in flight).
@@ -501,7 +524,7 @@ func (d *Document) deliver(n int64, hook bool) error {
 	}
 	d.delivered += n
 	if d.delivered > d.deliveryCeiling() {
-		return fmt.Errorf("reader: the content delivered passes %d bytes for this file: %w", d.deliveryCeiling(), ErrOverBudget)
+		return d.deliveryRefusal()
 	}
 	if hook && d.budget.Charge != nil && n > 0 {
 		if err := d.budget.Charge(n); err != nil {
