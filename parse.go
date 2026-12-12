@@ -252,7 +252,10 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 	if err := p.spend(costDictBase); err != nil { // the Stream node
 		return nil, err
 	}
-	if n, ok := p.streamLength(d); ok && start+n <= len(b) {
+	// Compared as int64 and never as start+n: /Length is the file's number, and
+	// near MaxInt64 the sum wraps (and on 32-bit the conversion truncates).
+	if n64, ok := p.streamLength(d); ok && n64 <= int64(len(b)-start) {
+		n := int(n64)
 		if end := endstreamAt(b, start+n); end >= 0 {
 			p.lex.pos = end
 			return &Stream{Dict: d, Raw: b[start : start+n]}, nil
@@ -286,7 +289,7 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 }
 
 // streamLength reads /Length, following an indirect reference when it can.
-func (p *parser) streamLength(d Dict) (int, bool) {
+func (p *parser) streamLength(d Dict) (int64, bool) {
 	o, err := Resolve(d.Get("Length"), p.resolve)
 	if err != nil {
 		return 0, false
@@ -295,7 +298,7 @@ func (p *parser) streamLength(d Dict) (int, bool) {
 	if !ok || n < 0 {
 		return 0, false
 	}
-	return int(n), true
+	return n, true
 }
 
 // endstreamAt reports the offset just past an endstream keyword that follows

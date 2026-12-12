@@ -5,7 +5,9 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
+	"sync/atomic"
 )
 
 // Reading digital signatures (ISO 32000-1 §12.8). This file finds the
@@ -243,6 +245,8 @@ type sigWalk struct {
 	// byDict holds the signature read from each /V reference, so that N fields
 	// pointing at one dictionary cost one read, not N.
 	byDict map[Ref]Signature
+	// direct holds the signature read from each direct /V dictionary, by identity.
+	direct map[uintptr]Signature
 	// endobjs holds the offset of every "endobj" in the file, ascending, built
 	// once on first need: the positional checks of N dictionaries in one object
 	// are then N binary searches, not N scans of that object (16 000 fields in
@@ -362,7 +366,20 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 		w.out = append(w.out, s)
 		return nil
 	}
-	w.out = append(w.out, w.signature(name, sd, vh2))
+	// ⛔ A DIRECT /V inherited by N direct kids is one dictionary: the gap was
+	// compared with its /Contents once per kid. It is judged once, and each kid
+	// takes the verdict under its own field name.
+	key := reflect.ValueOf(sd).Pointer()
+	s, done := w.direct[key]
+	if !done {
+		s = w.signature(name, sd, vh2)
+		if w.direct == nil {
+			w.direct = map[uintptr]Signature{}
+		}
+		w.direct[key] = s
+	}
+	s.Field = name
+	w.out = append(w.out, s)
 	return nil
 }
 
@@ -494,6 +511,7 @@ func (d *Document) gap(br []int64) (contents []byte, r [2][2]int, err error) {
 // or in an object stream) in a file that is not encrypted, or whose tail the
 // second range (ending at end) leaves out.
 func (d *Document) checkContentsObject(sd Dict, h holder, contents []byte, gapStart, end int, endobjs func() []int) (signed bool, err error) {
+	contentsCompared.Add(1)
 	if d.decrypt == nil {
 		parsed, ok := ToString(sd.Get("Contents"))
 		if !ok {
@@ -536,6 +554,10 @@ func (d *Document) checkContentsObject(sd Dict, h holder, contents []byte, gapSt
 }
 
 var endobj = []byte("endobj")
+
+// contentsCompared counts the checks of a gap against a dictionary's /Contents,
+// so a test can say how many a document costs (one per distinct dictionary).
+var contentsCompared atomic.Int64
 
 // endobjOffsets returns the offset of every "endobj" in the file, ascending,
 // indexing the file on the first call. "endobj" cannot overlap itself, so one

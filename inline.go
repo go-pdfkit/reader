@@ -29,7 +29,7 @@ func inlineImageEnd(b []byte, start int, d Dict) (int, error) {
 // to the next candidate. Every trial also goes through bud.Charge, because the
 // work is real even though the output is thrown away.
 func inlineImageEndBudget(b []byte, start int, d Dict, bud DecodeBudget) (int, error) {
-	if n, ok := inlineImageDataLength(d); ok && start+n <= len(b) && eiFollows(b, start+n) {
+	if n, ok := inlineImageDataLength(d); ok && n <= len(b)-start && eiFollows(b, start+n) {
 		return start + n, nil
 	}
 	// Compared as int64: /L is the file's number, and converted to a 32-bit int

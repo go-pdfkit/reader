@@ -794,9 +794,48 @@ func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
 				continue
 			}
 			seen[v.Num] = true
-			if target, err := d.Get(v); err == nil {
-				work = append(work, target)
+			for _, c := range d.childRefs(v) {
+				work = append(work, c)
 			}
+		default:
+			for _, c := range directRefs(o) {
+				work = append(work, c)
+			}
+		}
+	}
+	return seen
+}
+
+// childRefs lists the references an indirect object names through its DIRECT
+// elements, computed once per object. ⛔ Every page that reaches a shared object
+// used to re-walk all its direct elements (a 392 KB file of 2000 pages naming one
+// 100 000-element array allocated 3 GiB); the walk of a page is now bounded by
+// the references it keeps, which the partition charges.
+func (d *Document) childRefs(r Ref) []Ref {
+	if kids, ok := d.childRefsMemo[r.Num]; ok {
+		return kids
+	}
+	var kids []Ref
+	if target, err := d.Get(r); err == nil {
+		kids = directRefs(target)
+	}
+	if d.childRefsMemo == nil {
+		d.childRefsMemo = map[int][]Ref{}
+	}
+	d.childRefsMemo[r.Num] = kids
+	return kids
+}
+
+// directRefs collects the references inside o without following any of them.
+func directRefs(o Object) []Ref {
+	var refs []Ref
+	work := []Object{o}
+	for len(work) > 0 {
+		o := work[len(work)-1]
+		work = work[:len(work)-1]
+		switch v := o.(type) {
+		case Ref:
+			refs = append(refs, v)
 		case Dict:
 			for _, e := range v {
 				work = append(work, e)
@@ -809,5 +848,5 @@ func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
 			}
 		}
 	}
-	return seen
+	return refs
 }

@@ -22,24 +22,25 @@ var inheritable = []Name{"Resources", "MediaBox", "CropBox", "Rotate"}
 // A Document is a parsed PDF file: its cross-reference information, its
 // trailer, and lazy access to every object in it.
 type Document struct {
-	buf          []byte
-	xref         map[int]xrefEntry
-	trailer      Dict
-	cache        map[int]Object
-	loading      map[int]bool
-	objStms      map[int]map[int]Object
-	pages        []Ref
-	password     string
-	decrypt      *decryptor
-	encryptNum   int
-	encryptKnown bool
-	repaired     bool
-	budget       DecodeBudget
-	acct         *parseMeter // THE account: everything this document scans or builds from the file, together
-	spans        []span      // the plain objects already read, by start offset, for a rebuilt file
-	xrefErr      error       // the account's refusal while entries were being recorded
-	content      contentMemo // the last large content stream decoded, for pages that share it
-	delivered    int64       // decoded content handed to consumers, hit or miss, against deliveryCeiling
+	buf           []byte
+	xref          map[int]xrefEntry
+	trailer       Dict
+	cache         map[int]Object
+	loading       map[int]bool
+	objStms       map[int]map[int]Object
+	pages         []Ref
+	password      string
+	decrypt       *decryptor
+	encryptNum    int
+	encryptKnown  bool
+	repaired      bool
+	budget        DecodeBudget
+	acct          *parseMeter   // THE account: everything this document scans or builds from the file, together
+	spans         []span        // the plain objects already read, by start offset, for a rebuilt file
+	xrefErr       error         // the account's refusal while entries were being recorded
+	content       contentMemo   // the last large content stream decoded, for pages that share it
+	childRefsMemo map[int][]Ref // partition: the references each object names directly
+	delivered     int64         // decoded content handed to consumers, hit or miss, against deliveryCeiling
 }
 
 // A span is the part of the file one plain object was read from.
