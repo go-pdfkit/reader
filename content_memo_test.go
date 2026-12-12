@@ -197,6 +197,36 @@ func TestDeliveryChargeControl(t *testing.T) {
 
 // A memo hit decodes nothing, so the budget's own hook hears of its bytes from
 // the delivery: a hook that refuses refuses the second page, not only the first.
+func TestStreamOneByteOverTheCeilingIsRefused(t *testing.T) {
+	// A stream that inflates to exactly one byte more than the ceiling is not cut
+	// short (it reaches the decode bound, no further), so the charge refuses it.
+	// The ceiling is 32 file bytes per file byte, so iterate (a contraction: the
+	// file shrinks 1000:1) until the length settles, then scan around it.
+	base := len(sharedContentFile(1, 9<<20))
+	for i := 0; i < 6; i++ {
+		base = len(sharedContentFile(1, 32*base+8<<20+1))
+	}
+	for l := base - 40; l <= base+40; l++ {
+		n := 32*l + 8<<20 + 1
+		file := sharedContentFile(1, n)
+		if len(file) != l {
+			continue
+		}
+		doc, err := Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(doc.deliveryCeiling())+1 != n {
+			t.Fatalf("ceiling %d, stream %d", doc.deliveryCeiling(), n)
+		}
+		if _, err := doc.PageContentDecoded(1); !errors.Is(err, ErrOverBudget) {
+			t.Fatalf("a stream one byte over the ceiling got %v, want ErrOverBudget", err)
+		}
+		return
+	}
+	t.Fatal("no file length is its own fixed point")
+}
+
 func TestMemoHitIsReportedToTheHook(t *testing.T) {
 	var charged int64
 	hook := func(n int64) error {
