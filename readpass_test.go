@@ -143,6 +143,64 @@ func TestR16RSignatureGapComparedPerLeaf(t *testing.T) {
 	}
 }
 
+// A declared length that runs past the buffer is not believed, and nothing is
+// sliced with it: the stream is found by its endstream keyword.
+func TestADeclaredLengthPastTheBufferIsNotSliced(t *testing.T) {
+	for _, l := range []string{"7", "8", "100", "2147483647"} {
+		src := []byte("1 0 obj\n<</Length " + l + ">>\nstream\nabc\nendstream\nendobj\n")
+		var raw []byte
+		if crash := readPassPanics(func() {
+			_, o, _, err := ParseIndirectObject(src, nil)
+			if err != nil {
+				t.Errorf("/Length %s: %v", l, err)
+				return
+			}
+			raw = o.(*Stream).Raw
+		}); crash != nil {
+			t.Fatalf("/Length %s panicked: %v", l, crash)
+		}
+		if string(raw) != "abc" {
+			t.Errorf("/Length %s: raw %q, want abc", l, raw)
+		}
+	}
+	// A length that fits and is followed by endstream is believed over the first
+	// endstream the data spells.
+	_, in, _, err := ParseIndirectObject([]byte("1 0 obj\n<</Length 20>>\nstream\nabc endstream xyz 12\nendstream\nendobj\n"), nil)
+	if err != nil || string(in.(*Stream).Raw) != "abc endstream xyz 12" {
+		t.Errorf("a believed /Length: %v %v", in, err)
+	}
+	// The exact length is believed.
+	_, o, _, err := ParseIndirectObject([]byte("1 0 obj\n<</Length 3>>\nstream\nabc\nendstream\nendobj\n"), nil)
+	if err != nil || string(o.(*Stream).Raw) != "abc" {
+		t.Errorf("exact /Length: %v %v", o, err)
+	}
+}
+
+// An inline image whose dictionary promises more bytes than the content holds
+// is searched for its EI, and no slice is cut at the promised length.
+func TestAnInlineImageLongerThanItsContentIsNotSliced(t *testing.T) {
+	d := Dict{"W": Integer(10), "H": Integer(10), "BPC": Integer(8), "CS": Name("G")}
+	var end int
+	var err error
+	if crash := readPassPanics(func() { end, err = inlineImageEnd([]byte("abc EI"), 0, d) }); crash != nil {
+		t.Fatalf("inlineImageEnd panicked: %v", crash)
+	}
+	if err != nil || end != 3 {
+		t.Errorf("end = %d, %v; the scan for EI should find 3", end, err)
+	}
+	// The promised length, when an EI follows it, is believed over an EI the
+	// data spells earlier.
+	one := Dict{"W": Integer(10), "H": Integer(1), "BPC": Integer(8), "CS": Name("G")}
+	if end, err := inlineImageEnd([]byte("ab EI cdef EI"), 0, one); err != nil || end != 10 {
+		t.Errorf("end = %d, %v; want 10", end, err)
+	}
+	// The promised length, when an EI follows it, is believed.
+	data := append(bytes.Repeat([]byte{'a'}, 100), " EI"...)
+	if end, err := inlineImageEnd(data, 0, d); err != nil || end != 100 {
+		t.Errorf("end = %d, %v; want 100", end, err)
+	}
+}
+
 // The meter hands its charge to the hook once a chunk is pending, exactly at
 // the chunk and not a byte later.
 func TestParseMeterChargesAtTheChunkBoundary(t *testing.T) {
