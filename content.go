@@ -128,6 +128,7 @@ type ContentScanner struct {
 	at     int
 	err    error
 	budget DecodeBudget
+	bound  *docBound // set by Document.ContentScanner; SetDecodeBudget cannot shed it
 	// opm accounts for what the operation being read has built so far (its
 	// operands and an inline image's dictionary); lastCost is what the last
 	// operation emitted cost.
@@ -160,7 +161,47 @@ func NewContentScanner(data []byte) *ContentScanner {
 // while it looks for where they end (see [DecodeBudget]). The trial decodes of
 // all the candidate EI keywords of one image share the budget's Limit, and each
 // is charged to its hook. [Document.PageOperations] installs the document's.
-func (s *ContentScanner) SetDecodeBudget(b DecodeBudget) { s.budget = b }
+//
+// A zero field of b means the default for that field, never "unlimited": a zero
+// Limit is [DefaultDecodeLimit], and a nil Charge is the document's hook on a
+// scanner made by [Document.ContentScanner] (none on a bare one). A scanner
+// made by a Document stays bound to its delivery ceiling and to the limit it
+// was made with whatever b says: b can narrow its Limit and replace its hook,
+// never shed them.
+func (s *ContentScanner) SetDecodeBudget(b DecodeBudget) {
+	if s.bound != nil {
+		b = s.bound.apply(b)
+	}
+	s.budget = b
+}
+
+// docBound is what a [Document.ContentScanner] keeps of its document that no
+// SetDecodeBudget can unset.
+type docBound struct {
+	limit   int64             // the most one filter may produce
+	deliver func(int64) error // the delivery ceiling's charge
+	hook    func(int64) error // the document budget's hook, or nil
+}
+
+// apply is b as a bound scanner may hold it: its Limit no larger than the
+// bound's, the delivery charge always paid, the document's hook where b has none.
+func (k *docBound) apply(b DecodeBudget) DecodeBudget {
+	out := DecodeBudget{Limit: min(k.limit, b.limit())}
+	hook := k.hook
+	if b.Charge != nil {
+		hook = b.Charge
+	}
+	out.Charge = func(n int64) error {
+		if err := k.deliver(n); err != nil {
+			return err
+		}
+		if hook != nil {
+			return hook(n)
+		}
+		return nil
+	}
+	return out
+}
 
 // Err reports the first malformed token the scan stepped over, if any.
 func (s *ContentScanner) Err() error { return s.err }
@@ -355,19 +396,17 @@ func (d *Document) ContentScanner(data []byte) *ContentScanner {
 	if left := d.deliveryCeiling() - d.delivered; deliveryOn && left+1 < b.limit() {
 		b.Limit = max(left+1, 1)
 	}
-	b.Charge = func(n int64) error {
+	deliver := func(n int64) error {
 		if deliveryOn {
 			d.delivered += n
 			if d.delivered > d.deliveryCeiling() {
 				return d.deliveryRefusal()
 			}
 		}
-		if hook != nil {
-			return hook(n)
-		}
 		return nil
 	}
-	s.budget = b
+	s.bound = &docBound{limit: b.limit(), deliver: deliver, hook: hook}
+	s.SetDecodeBudget(DecodeBudget{})
 	return s
 }
 

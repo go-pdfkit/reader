@@ -35,6 +35,15 @@ const maxFilterChain = 8
 var ErrOverBudget = errors.New("reader: decode budget exceeded")
 
 // A DecodeBudget bounds what the filters of one stream may produce.
+//
+// There is no unlimited budget: a zero field means the default for that field,
+// never "no bound". The zero DecodeBudget therefore is the default limit with no
+// hook, and a Limit-only budget has no hook. A scanner made by
+// [Document.ContentScanner] stays bound to the document's delivery ceiling and
+// limit whatever it is given ([ContentScanner.SetDecodeBudget] can narrow the
+// limit and replace the hook, not shed them). Every byte any filter stage
+// produces is charged to the document's ceiling, whether the chain succeeds, is
+// refused or fails.
 type DecodeBudget struct {
 	// Limit is the most bytes any one filter of a chain may produce. Zero (or a
 	// negative value) means [DefaultDecodeLimit]; a value above 1 GiB means 1 GiB.
@@ -46,6 +55,11 @@ type DecodeBudget struct {
 	// [ErrOverBudget] and the hook's own error. The total passed to Charge never
 	// exceeds what the filters actually produced.
 	Charge func(n int64) error
+
+	// produced, when set, is the running total of every byte any filter stage
+	// produced under this budget, whatever the outcome of the chain. It is how
+	// the document charges the WORK a chain did, not only what it delivered.
+	produced *int64
 }
 
 func (b DecodeBudget) limit() int64 {
@@ -65,10 +79,12 @@ type meter struct {
 	charge func(int64) error
 	out    int64 // bytes of output produced
 	aux    int64 // bytes of working memory held
+
+	produced *int64 // the budget's tally of every stage's output, or nil
 }
 
 func newMeter(b DecodeBudget) *meter {
-	return &meter{limit: b.limit(), charge: b.Charge}
+	return &meter{limit: b.limit(), charge: b.Charge, produced: b.produced}
 }
 
 // limitMeter is a meter with a ceiling and no hook (the old *Limit entry points).
@@ -86,6 +102,9 @@ func (m *meter) grow(n int64) error {
 		return err
 	}
 	m.out += n
+	if m.produced != nil {
+		*m.produced += n
+	}
 	return nil
 }
 

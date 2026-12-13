@@ -559,12 +559,14 @@ func (d *Document) decodeRaw(s *Stream, resolve Resolver) Decoded {
 	if left+1 < asked {
 		b.Limit = left + 1
 	}
+	var produced int64
+	b.produced = &produced
 	dec := DecodeRecoveringBudget(s.Dict, s.Raw, resolve, b)
 	if b.limit() < asked && dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) {
 		d.structural = d.deliveryCeiling() + 1
 		return Decoded{Recovered: true, Cause: d.structureRefusal()}
 	}
-	d.structural += int64(len(dec.Data))
+	d.structural += max(int64(len(dec.Data)), produced)
 	return dec
 }
 
@@ -622,14 +624,7 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 	// caller's own Limit refuses delivers nothing, yet it did the work, and the
 	// ceiling must see that work or a loop of refused decodes is free.
 	var inflated int64
-	hook := b.Charge
-	b.Charge = func(n int64) error {
-		inflated += n
-		if hook != nil {
-			return hook(n)
-		}
-		return nil
-	}
+	b.produced = &inflated
 	dec := DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, b)
 	refused := dec.Recovered && errors.Is(dec.Cause, ErrOverBudget)
 	if b.limit() < asked && refused {
@@ -637,10 +632,9 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 		d.delivered = d.deliveryCeiling() + 1
 		return Decoded{}, d.deliveryRefusal()
 	}
-	charge := int64(len(dec.Data))
-	if refused {
-		charge = max(charge, inflated)
-	}
+	// Every byte any stage produced is charged, whatever the outcome: a chain
+	// that inflates and then delivers nothing, or fails, did the work.
+	charge := max(int64(len(dec.Data)), inflated)
 	if discounted {
 		charge = (charge + imageDiscount - 1) / imageDiscount
 	}

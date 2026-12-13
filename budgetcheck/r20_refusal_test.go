@@ -75,32 +75,6 @@ func TestR20DotImportNamesAreStubbed(t *testing.T) {
 	}
 }
 
-// Only the zero DecodeBudget given to a scanner is a use.
-func TestR20ScannerRebudgetOnlyTheZeroLiteral(t *testing.T) {
-	dir := t.TempDir()
-	plant(t, dir, "s.go", r20imp+`
-type other struct{}
-
-func (other) SetDecodeBudget(reader.DecodeBudget) {}
-
-func f(d *reader.Document, s *reader.ContentScanner, b reader.DecodeBudget, o other) {
-	s.SetDecodeBudget(b)
-	s.SetDecodeBudget(reader.DecodeBudget{MaxBytes: 1})
-	o.SetDecodeBudget(reader.DecodeBudget{})
-	d.SetDecodeBudget(reader.DecodeBudget{})
-	s.SetDecodeBudget(reader.Document{})
-	g := func(int) {}
-	g(1)
-	reader.Other(1)
-	s.SetDecodeBudget(reader.DecodeBudget{}) // the one use
-}
-`)
-	uses, _, err := Check(dir)
-	if err != nil || len(uses) != 1 || !strings.HasSuffix(uses[0], "reader.SetDecodeBudget(reader.DecodeBudget{})") {
-		t.Fatalf("uses=%v err=%v", uses, err)
-	}
-}
-
 // A file that does not parse is refused with the parser's own error, not with a
 // type-check of whatever tree the parser could recover from it.
 func TestR20SyntaxErrorIsTheParsersOwn(t *testing.T) {

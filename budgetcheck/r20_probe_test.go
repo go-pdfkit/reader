@@ -74,7 +74,9 @@ func F(raw []byte) { dec(nil, raw, nil) }
 	}
 }
 
-// A scanner from the document whose budget is replaced by the consumer.
+// A scanner from the document whose budget is replaced by the consumer is not
+// a use: the reader keeps a document's scanner bound to its ceiling at run time
+// (TestR21DocumentScannerCannotShedItsBinding), so no spelling needs a pattern.
 func TestR20ProbeScannerRebudget(t *testing.T) {
 	dir := t.TempDir()
 	r20write(t, dir, "use.go", `package consumer
@@ -92,10 +94,7 @@ func F(d *reader.Document, data []byte) {
 }
 `)
 	uses, _, err := Check(dir)
-	t.Logf("uses=%v err=%v", uses, err)
-	if len(uses) != 0 {
-		t.Logf("caught")
-	} else {
-		t.Errorf("unbinding the document scanner from the ceiling is not seen by the gate")
+	if err != nil || len(uses) != 0 {
+		t.Errorf("uses=%v err=%v", uses, err)
 	}
 }

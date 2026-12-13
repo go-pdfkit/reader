@@ -11,31 +11,46 @@
 // identifier denote one of those functions", not "does this line contain a
 // string".
 //
-// The check also refuses a ContentScanner whose budget is replaced by the zero
-// value: s.SetDecodeBudget(reader.DecodeBudget{}) unbinds the scanner from the
-// document's ceiling just as a package-level decoder does.
+// The check does NOT look at what a consumer gives to SetDecodeBudget. That
+// rule was a pattern, and every round found a spelling around it (a variable, a
+// parenthesised literal, a method value...); the reader now holds the property
+// itself: a zero field of a DecodeBudget means the default for that field, never
+// "unlimited", and a ContentScanner made by a Document stays bound to the
+// document's delivery ceiling whatever budget it is given. There is no
+// spelling of the zero value that unbinds it, so there is nothing to match.
 //
 // A gate that cannot read refuses. A file that does not parse, a package that
 // does not type-check (beyond the references the stub importer cannot resolve
-// by design) and a directory that cannot be listed are errors that name the
-// file, never a silent pass. Build constraints are honoured, for each of the
-// platforms in Platforms: a file that no platform selects is not examined, and a
-// file that any platform selects is.
+// by design), a directory that cannot be listed, the platform list the Go tool
+// cannot give, and a file that no platform and no tag selects (so that it
+// cannot be examined) are errors that name the file, never a silent pass.
+//
+// Build constraints are honoured for EVERY GOOS/GOARCH pair `go tool dist list`
+// names, with cgo on and off, and for every combination of the custom tags the
+// tree's own constraints mention (at most maxTags per directory): a file that
+// any combination selects is examined. Only the tag "ignore", which the go
+// command never satisfies, keeps a file out.
 package budgetcheck
 
 import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"io/fs"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// maxTags is the most custom build tags one directory may mention: its
+// combinations are enumerated, and 2^maxTags of them are checked per platform.
+const maxTags = 6
 
 // ReaderPath is the import path of the reader.
 const ReaderPath = "github.com/go-pdfkit/reader"
@@ -49,19 +64,81 @@ var Forbidden = []string{
 	"NewContentScanner", "Operations", "OperationsBudget",
 }
 
-// Platforms are the GOOS/GOARCH pairs whose build constraints are evaluated: a
-// source file is examined if any of them selects it.
-var Platforms = [][2]string{
-	{"linux", "amd64"}, {"linux", "386"}, {"darwin", "arm64"}, {"windows", "amd64"},
-	{"freebsd", "amd64"}, {"js", "wasm"}, {"wasip1", "wasm"}, {"aix", "ppc64"},
+// distList is the platform list, as the Go tool prints it ("os/arch" per line).
+// A variable so that a test can make the tool unreadable.
+var distList = func() ([]byte, error) {
+	return exec.Command("go", "tool", "dist", "list").Output()
+}
+
+// platforms returns every GOOS/GOARCH pair the Go tool can build for; none, or
+// a list it cannot read, is an error.
+func platforms() ([][2]string, error) {
+	out, err := distList()
+	if err != nil {
+		return nil, fmt.Errorf("budgetcheck: the platform list (go tool dist list) cannot be read: %w", err)
+	}
+	var ps [][2]string
+	for _, l := range strings.Fields(string(out)) {
+		goos, goarch, ok := strings.Cut(l, "/")
+		if !ok {
+			return nil, fmt.Errorf("budgetcheck: go tool dist list gave %q, not os/arch", l)
+		}
+		ps = append(ps, [2]string{goos, goarch})
+	}
+	if len(ps) == 0 {
+		return nil, fmt.Errorf("budgetcheck: go tool dist list names no platform")
+	}
+	return ps, nil
+}
+
+// fileTags returns the tags a source file's build constraints mention, and
+// whether it says "ignore".
+func fileTags(f string) (tags []string, ignore bool, err error) {
+	af, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ParseComments|parser.PackageClauseOnly)
+	if err != nil {
+		return nil, false, err
+	}
+	var walk func(constraint.Expr)
+	walk = func(e constraint.Expr) {
+		switch e := e.(type) {
+		case *constraint.AndExpr:
+			walk(e.X)
+			walk(e.Y)
+		case *constraint.OrExpr:
+			walk(e.X)
+			walk(e.Y)
+		case *constraint.NotExpr:
+			walk(e.X)
+		case *constraint.TagExpr:
+			if e.Tag == "ignore" {
+				ignore = true
+			} else {
+				tags = append(tags, e.Tag)
+			}
+		}
+	}
+	for _, cg := range af.Comments {
+		// PackageClauseOnly stops the parser at the package clause, so these
+		// are the comments before it: the only place a constraint counts.
+		for _, c := range cg.List {
+			if !constraint.IsGoBuild(c.Text) && !constraint.IsPlusBuild(c.Text) {
+				continue
+			}
+			e, perr := constraint.Parse(c.Text)
+			if perr != nil {
+				return nil, false, fmt.Errorf("%s: %w", f, perr)
+			}
+			walk(e)
+		}
+	}
+	return tags, ignore, nil
 }
 
 // Check parses and type-checks every package under root (subpackages included,
 // test files, testdata, vendor and .git excluded) and returns one line per use
 // of a forbidden function, "file:line: reader.Name", sorted, with the number of
 // source files examined. A use is any identifier that denotes the function: a
-// call, a function value, a call through an aliased or dot import; a zero-value
-// DecodeBudget given to a ContentScanner's SetDecodeBudget is a use too.
+// call, a function value, a call through an aliased or dot import.
 // A file that does not parse or a package that does not type-check is an error
 // naming it.
 func Check(root string) (uses []string, files int, err error) {
@@ -89,42 +166,104 @@ func Check(root string) (uses []string, files int, err error) {
 	for _, n := range Forbidden {
 		bad[n] = true
 	}
+	plats, err := platforms()
+	if err != nil {
+		return nil, 0, err
+	}
 	imp := &stubImporter{pkgs: map[string]*types.Package{}}
 	seen := map[string]bool{}
 	counted := map[string]bool{}
+	fset := token.NewFileSet()
+	asts := map[string]*ast.File{}
 	for dir, names := range dirs {
-		for _, plat := range Platforms {
-			ctxt := build.Default
-			ctxt.GOOS, ctxt.GOARCH = plat[0], plat[1]
-			ctxt.CgoEnabled = true
-			fset := token.NewFileSet()
-			groups := map[string][]*ast.File{}
-			for _, f := range names {
-				ok, merr := ctxt.MatchFile(dir, filepath.Base(f))
-				if merr != nil {
-					return nil, 0, fmt.Errorf("%s: %w", f, merr)
-				}
-				if !ok {
-					continue
-				}
-				counted[f] = true
-				af, perr := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
-				if perr != nil {
-					return nil, 0, perr
-				}
-				groups[af.Name.Name] = append(groups[af.Name.Name], af)
+		sort.Strings(names)
+		// The custom tags this directory's constraints mention, and the files
+		// that say "ignore" (which no combination selects).
+		tagSet := map[string]bool{}
+		ignored := map[string]bool{}
+		for _, f := range names {
+			tags, ignore, terr := fileTags(f)
+			if terr != nil {
+				return nil, 0, terr
 			}
-			for pkgName, parsed := range groups {
-				found, cerr := checkPackage(imp, fset, pkgName, parsed, bad)
-				if cerr != nil {
-					return nil, 0, cerr
-				}
-				for _, u := range found {
-					if !seen[u] {
-						seen[u] = true
-						uses = append(uses, u)
+			ignored[f] = ignore
+			for _, t := range tags {
+				tagSet[t] = true
+			}
+		}
+		for _, p := range plats {
+			delete(tagSet, p[0])
+			delete(tagSet, p[1])
+		}
+		for _, t := range []string{"cgo", "unix", "gc", "gccgo"} {
+			delete(tagSet, t)
+		}
+		var custom []string
+		for t := range tagSet {
+			if !strings.HasPrefix(t, "go1.") {
+				custom = append(custom, t)
+			}
+		}
+		sort.Strings(custom)
+		if len(custom) > maxTags {
+			return nil, 0, fmt.Errorf("budgetcheck: %s mentions %d custom build tags (%s), more than the %d whose combinations are checked", dir, len(custom), strings.Join(custom, " "), maxTags)
+		}
+		checked := map[string]bool{}
+		for _, plat := range plats {
+			for _, cgo := range []bool{true, false} {
+				for mask := 0; mask < 1<<len(custom); mask++ {
+					ctxt := build.Default
+					ctxt.GOOS, ctxt.GOARCH, ctxt.CgoEnabled = plat[0], plat[1], cgo
+					ctxt.BuildTags = nil
+					for i, t := range custom {
+						if mask&(1<<i) != 0 {
+							ctxt.BuildTags = append(ctxt.BuildTags, t)
+						}
+					}
+					var chosen []string
+					for _, f := range names {
+						// MatchFile fails only on a file it cannot read or whose
+						// constraint it cannot parse; fileTags refused both above.
+						if ok, _ := ctxt.MatchFile(dir, filepath.Base(f)); ok {
+							chosen = append(chosen, f)
+						}
+					}
+					key := strings.Join(chosen, "\x00")
+					if checked[key] {
+						continue
+					}
+					checked[key] = true
+					groups := map[string][]*ast.File{}
+					for _, f := range chosen {
+						counted[f] = true
+						af := asts[f]
+						if af == nil {
+							var perr error
+							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution); perr != nil {
+								return nil, 0, perr
+							}
+							asts[f] = af
+						}
+						groups[af.Name.Name] = append(groups[af.Name.Name], af)
+					}
+					for pkgName, parsed := range groups {
+						found, cerr := checkPackage(imp, fset, pkgName, parsed, bad)
+						if cerr != nil {
+							return nil, 0, cerr
+						}
+						for _, u := range found {
+							if !seen[u] {
+								seen[u] = true
+								uses = append(uses, u)
+							}
+						}
 					}
 				}
+			}
+		}
+		for _, f := range names {
+			if !counted[f] && !ignored[f] {
+				return nil, 0, fmt.Errorf("budgetcheck: %s is selected by no platform and no combination of its tags, so it cannot be examined", f)
 			}
 		}
 	}
@@ -145,9 +284,7 @@ func checkPackage(imp *stubImporter, fset *token.FileSet, name string, parsed []
 		}
 	}
 	info := &types.Info{
-		Uses:       map[*ast.Ident]types.Object{},
-		Types:      map[ast.Expr]types.TypeAndValue{},
-		Selections: map[*ast.SelectorExpr]*types.Selection{},
+		Uses: map[*ast.Ident]types.Object{},
 	}
 	var errs []types.Error
 	conf := types.Config{Importer: imp, Error: func(e error) {
@@ -164,29 +301,6 @@ func checkPackage(imp *stubImporter, fset *token.FileSet, name string, parsed []
 		if obj.Pkg() != nil && obj.Pkg().Path() == ReaderPath && bad[obj.Name()] {
 			uses = append(uses, fmt.Sprintf("%s: reader.%s", fset.Position(id.Pos()), obj.Name()))
 		}
-	}
-	for _, f := range parsed {
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) != 1 {
-				return true
-			}
-			// A call whose function is not a selector gives a nil key, which
-			// selects nothing.
-			sel, _ := call.Fun.(*ast.SelectorExpr)
-			s := info.Selections[sel]
-			if s == nil || s.Obj().Name() != "SetDecodeBudget" || s.Obj().Pkg().Path() != ReaderPath {
-				return true
-			}
-			lit, ok := call.Args[0].(*ast.CompositeLit)
-			if !ok || len(lit.Elts) != 0 {
-				return true
-			}
-			if nt, ok := info.Types[lit].Type.(*types.Named); ok && nt.Obj().Name() == "DecodeBudget" {
-				uses = append(uses, fmt.Sprintf("%s: reader.SetDecodeBudget(reader.DecodeBudget{})", fset.Position(call.Pos())))
-			}
-			return true
-		})
 	}
 	return uses, nil
 }
@@ -233,22 +347,12 @@ func stubbed(te types.Error, dot bool, files []*ast.File, info *types.Info, imp 
 	return named
 }
 
-// stubType reports whether t is a type the stub importer made: the shared
-// signature of the forbidden functions, or a named type of a stubbed package
-// (possibly behind a pointer).
-func (s *stubImporter) stubType(t types.Type) bool {
-	if p, ok := t.(*types.Pointer); ok {
-		t = p.Elem()
-	}
-	if t == types.Type(s.sig) {
-		return true
-	}
-	n, ok := t.(*types.Named)
-	return ok && n.Obj().Pkg() != nil && s.pkgs[n.Obj().Pkg().Path()] == n.Obj().Pkg()
-}
+// stubType reports whether t is the shared signature the stub importer gave the
+// forbidden functions.
+func (s *stubImporter) stubType(t types.Type) bool { return t == types.Type(s.sig) }
 
-// stubImporter gives the reader a package that holds the forbidden functions
-// and the types the scanner rule needs, and every other import an empty one: the
+// stubImporter gives the reader a package that holds the forbidden functions,
+// and every other import an empty one: the
 // question is only which identifiers resolve to the reader's functions, and
 // references the stubs cannot resolve do not hide a use that resolved.
 type stubImporter struct {
@@ -268,20 +372,6 @@ func (s *stubImporter) Import(p string) (*types.Package, error) {
 		for _, n := range Forbidden {
 			pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, n, s.sig))
 		}
-		named := func(n string) *types.Named {
-			tn := types.NewTypeName(token.NoPos, pkg, n, nil)
-			nt := types.NewNamed(tn, types.NewStruct(nil, nil), nil)
-			pkg.Scope().Insert(tn)
-			return nt
-		}
-		budget, scanner, doc := named("DecodeBudget"), named("ContentScanner"), named("Document")
-		scanner.AddMethod(types.NewFunc(token.NoPos, pkg, "SetDecodeBudget", types.NewSignatureType(
-			types.NewVar(token.NoPos, pkg, "s", types.NewPointer(scanner)), nil, nil,
-			types.NewTuple(types.NewVar(token.NoPos, pkg, "b", budget)), nil, false)))
-		doc.AddMethod(types.NewFunc(token.NoPos, pkg, "ContentScanner", types.NewSignatureType(
-			types.NewVar(token.NoPos, pkg, "d", types.NewPointer(doc)), nil, nil,
-			types.NewTuple(types.NewVar(token.NoPos, pkg, "data", types.NewSlice(types.Typ[types.Byte]))),
-			types.NewTuple(types.NewVar(token.NoPos, pkg, "", types.NewPointer(scanner))), false)))
 	}
 	pkg.MarkComplete()
 	s.pkgs[p] = pkg

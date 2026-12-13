@@ -1522,6 +1522,18 @@ doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudg
   decode; the trials of one image share ONE ceiling and each is charged to the
   hook, so a stream of many `EI`s cannot decode a bomb once per candidate. For a
   bare scanner, `ContentScanner.SetDecodeBudget` or `OperationsBudget`.
+- A zero `DecodeBudget` field means the default for that field, never
+  "unlimited": there is no unlimited budget. A scanner from
+  `Document.ContentScanner` stays bound to the document's delivery ceiling and
+  limit whatever budget it is given (it can narrow the limit and replace the
+  hook, not shed them). Every byte any filter stage of a chain produces is
+  charged to the document's ceiling whether the chain succeeds, is refused or
+  fails, so a chain of cheap filters over a bomb cannot do unbounded work
+  uncharged.
+- `budgetcheck.Check` enumerates every `GOOS/GOARCH` of `go tool dist list`,
+  with cgo on and off and every combination of up to six custom build tags; a
+  file selected by none of them (other than `//go:build ignore`) is an error.
+  `budgetcheck.Platforms` was removed.
 
 ## Install
 
