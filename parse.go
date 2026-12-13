@@ -188,11 +188,17 @@ func (p *parser) expectUint(what string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if t.kind != tokInteger || t.i < 0 {
+	if t.kind != tokInteger || t.i < 0 || t.i > intCeiling {
 		return 0, &SyntaxError{t.pos, what + " expected"}
 	}
 	return int(t.i), nil
 }
+
+// intCeiling is the largest integer token that int holds. On a 32-bit platform
+// int(t.i) of 4294967297 is 1, which names another object; a number past it is
+// refused as a syntax error and never truncated. It is a variable so a 64-bit
+// test can lower it to what a 32-bit build would have.
+var intCeiling = int64(^uint(0) >> 1)
 
 // expectKeyword requires the given keyword next.
 func (p *parser) expectKeyword(kw string) error {
@@ -386,8 +392,8 @@ func (p *parser) parseFrom(t token) (Object, error) {
 // the same way. Only two tokens of lookahead separate them.
 func (p *parser) maybeRef(t token) (Object, error) {
 	save := p.lex.pos
-	if t.i >= 0 {
-		if t2, err := p.lex.next(); err == nil && t2.kind == tokInteger && t2.i >= 0 {
+	if t.i >= 0 && t.i <= intCeiling {
+		if t2, err := p.lex.next(); err == nil && t2.kind == tokInteger && t2.i >= 0 && t2.i <= intCeiling {
 			if t3, err := p.lex.next(); err == nil && t3.kind == tokKeyword && string(t3.text) == "R" {
 				return Ref{Num: int(t.i), Gen: int(t2.i)}, nil
 			}

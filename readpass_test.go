@@ -219,3 +219,26 @@ func TestParseMeterChargesAtTheChunkBoundary(t *testing.T) {
 		t.Errorf("at the chunk, %d bytes were charged, want %d", charged, parseChargeChunk)
 	}
 }
+
+// On a 32-bit build int(4294967297) is 1: an object number, a generation or a
+// reference that large named another object. The ceiling is lowered here to what
+// a 32-bit int holds, so the 64-bit test run takes the same branch.
+func TestR16RIntegerTokensPastIntAreRefused(t *testing.T) {
+	restore := intCeiling
+	defer func() { intCeiling = restore }()
+	intCeiling = 99
+
+	for _, src := range []string{
+		"100 0 obj\n<<>>\nendobj\n",
+		"7 100 obj\n<<>>\nendobj\n",
+		"7 0 obj\n[100 0 R]\nendobj\n",
+		"7 0 obj\n[1 100 R]\nendobj\n",
+	} {
+		if _, _, _, err := ParseIndirectObject([]byte(src), nil); err == nil {
+			t.Errorf("%q was accepted with a number past int", src)
+		}
+	}
+	if _, _, _, err := ParseIndirectObject([]byte("7 0 obj\n[99 0 R]\nendobj\n"), nil); err != nil {
+		t.Errorf("a reference at the ceiling was refused: %v", err)
+	}
+}
