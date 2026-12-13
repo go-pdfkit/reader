@@ -33,6 +33,7 @@ func touch(name string) {
 // oracleExempt: exported names that take no input from the file, with why.
 var oracleExempt = map[string]string{
 	"Document.BeginOperation": "resets the delivery counter and reads nothing from the file; TestR17CeilingIsPerOperation drives it",
+	"Document.HoldOperation":  "resets the delivery counter and reads nothing from the file; TestR17HoldOperationSpansItsPages drives it",
 }
 
 // exportedAPI lists every exported function and method of the package's

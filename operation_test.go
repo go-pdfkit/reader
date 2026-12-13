@@ -32,6 +32,51 @@ func TestR17CeilingIsPerOperation(t *testing.T) {
 	}
 }
 
+// A consumer that reads every page of a document in one operation holds the
+// scope: a per-page BeginOperation inside it (a renderer's, an extractor's) does
+// not reset the count, so the bound is the operation's, not the page count times
+// the ceiling. Red without the `holds == 0` test in BeginOperation: every
+// scope would then deliver `first` pages again.
+func TestR17HoldOperationSpansItsPages(t *testing.T) {
+	const pages = 400
+	doc, err := Open(sharedContentFile(pages, 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pagesUntilRefused(t, doc, pages)
+	if first < 1 {
+		t.Fatalf("the first scope delivered %d pages", first)
+	}
+
+	end := doc.HoldOperation()
+	inner := doc.HoldOperation() // nests: only the outermost resets
+	delivered := 0
+	for p := 1; p <= pages; p++ {
+		doc.BeginOperation() // what a per-page renderer does
+		if _, err := doc.PageContent(p); err != nil {
+			if !errors.Is(err, ErrOverBudget) {
+				t.Fatal(err)
+			}
+			break
+		}
+		delivered++
+	}
+	if delivered < 1 || delivered > first {
+		t.Fatalf("a held scope delivered %d pages across per-page scopes, one scope allows %d", delivered, first)
+	}
+	inner()
+	inner() // idempotent
+	doc.BeginOperation()
+	if _, err := doc.PageContent(1); !errors.Is(err, ErrOverBudget) {
+		t.Fatalf("an inner release ended the outer hold: %v", err)
+	}
+	end()
+	doc.BeginOperation()
+	if _, err := doc.PageContent(1); err != nil {
+		t.Fatalf("after the last release a new scope: %v", err)
+	}
+}
+
 // DecodeStream and its recovering forms hand out decoded bytes too, and are
 // charged to the same ceiling: a stream decoded again and again is refused.
 func TestR17DecodeStreamIsCharged(t *testing.T) {

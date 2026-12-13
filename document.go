@@ -40,6 +40,7 @@ type Document struct {
 	xrefErr       error         // the account's refusal while entries were being recorded
 	content       contentMemo   // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref // partition: the references each object names directly
+	holds         int           // HoldOperation scopes open; BeginOperation is a no-op while any is
 	delivered     int64         // decoded content handed to consumers, hit or miss, against deliveryCeiling
 }
 
@@ -565,7 +566,37 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 // scope per operation and each is held to the same bound as the first. A
 // consumer that never calls it is held to the bound for the whole life of the
 // Document, as before. Not safe for concurrent use, like the Document.
-func (d *Document) BeginOperation() { d.delivered = 0 }
+//
+// It does nothing while a scope is held (see [Document.HoldOperation]): a
+// renderer that opens one scope per page, called page after page by a consumer
+// whose operation is the whole document, would otherwise multiply the bound by
+// the page count.
+func (d *Document) BeginOperation() {
+	if d.holds == 0 {
+		d.delivered = 0
+	}
+}
+
+// HoldOperation opens a new delivery scope, like [Document.BeginOperation], and
+// keeps it open until the returned function is called: a BeginOperation made in
+// between (by a renderer or an extractor that scopes a single page, called here
+// for every page of a document) does not reset the count. The unit the ceiling
+// bounds is then the whole of the caller's operation, however many pages it
+// reads. Holds nest: only the outermost one resets the count. The returned
+// function may be called more than once.
+func (d *Document) HoldOperation() (end func()) {
+	if d.holds == 0 {
+		d.delivered = 0
+	}
+	d.holds++
+	released := false
+	return func() {
+		if !released {
+			released = true
+			d.holds--
+		}
+	}
+}
 
 // Catalog returns the document catalogue the trailer's /Root names.
 func (d *Document) Catalog() (Dict, error) {
