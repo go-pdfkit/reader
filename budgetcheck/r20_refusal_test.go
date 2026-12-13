@@ -101,6 +101,17 @@ func f(d *reader.Document, s *reader.ContentScanner, b reader.DecodeBudget, o ot
 	}
 }
 
+// A file that does not parse is refused with the parser's own error, not with a
+// type-check of whatever tree the parser could recover from it.
+func TestR20SyntaxErrorIsTheParsersOwn(t *testing.T) {
+	dir := t.TempDir()
+	plant(t, dir, "syn.go", "package p\nfunc f( {\n")
+	_, _, err := Check(dir)
+	if err == nil || !strings.Contains(err.Error(), "syn.go") || strings.Contains(err.Error(), "type-check") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestR20UnreadableFileIsAnError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Getuid() == 0 {
 		t.Skip("file modes do not deny the reader here")

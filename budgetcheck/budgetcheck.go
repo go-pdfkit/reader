@@ -171,10 +171,9 @@ func checkPackage(imp *stubImporter, fset *token.FileSet, name string, parsed []
 			if !ok || len(call.Args) != 1 {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
+			// A call whose function is not a selector gives a nil key, which
+			// selects nothing.
+			sel, _ := call.Fun.(*ast.SelectorExpr)
 			s := info.Selections[sel]
 			if s == nil || s.Obj().Name() != "SetDecodeBudget" || s.Obj().Pkg().Path() != ReaderPath {
 				return true
