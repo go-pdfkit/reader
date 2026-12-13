@@ -108,6 +108,29 @@ func TestAPictureIsCutAtItsDeclaredSize(t *testing.T) {
 	}
 }
 
+// A size that is a reference the file cannot resolve (an object that is
+// itself) is a picture whose size is unknown: it is charged in full.
+func TestAnUnresolvableSizeIsNotTrusted(t *testing.T) {
+	wr := NewWriter("1.7")
+	pagesRef := wr.Reserve()
+	loop := wr.Reserve()
+	wr.Put(loop, loop)
+	wr.Put(pagesRef, Dict{"Type": Name("Pages"), "Kids": Array{}, "Count": Integer(0)})
+	root := wr.Add(Dict{"Type": Name("Catalog"), "Pages": pagesRef})
+	b, err := wr.Finish(Dict{"Root": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := Open(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Dict{"Subtype": Name("Image"), "Width": loop, "Height": Integer(10), "ColorSpace": Name("DeviceGray")}
+	if got, ok := doc.declaredImageBytes(d); ok || got != 0 {
+		t.Fatalf("a size that does not resolve was trusted: %d,%v", got, ok)
+	}
+}
+
 func TestDeclaredImageBytes(t *testing.T) {
 	doc := &Document{}
 	cases := []struct {

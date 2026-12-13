@@ -631,10 +631,7 @@ func (d *Document) declaredImageBytes(dict Dict) (int64, bool) {
 		return 0, false
 	}
 	get := func(k Name) Object {
-		o, err := d.Resolve(dict.Get(k))
-		if err != nil {
-			return nil
-		}
+		o, _ := d.Resolve(dict.Get(k)) // an unresolvable entry is nil, which no To* accepts
 		return o
 	}
 	w, ok1 := ToInt(get("Width"))
