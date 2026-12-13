@@ -119,6 +119,9 @@ func TestSharedContentIsDecodedOnce(t *testing.T) {
 	defer func() { contentMemoOn = true }()
 	d, _ := doc.PageContentDecoded(1)
 	e, _ := doc.PageContentDecoded(2)
+	if len(d.Data) == 0 || len(e.Data) == 0 {
+		t.Fatalf("the pages decoded to %d and %d bytes", len(d.Data), len(e.Data))
+	}
 	if &d.Data[0] == &e.Data[0] {
 		t.Error("the memo is off and two pages still share the bytes: the control measures nothing")
 	}
@@ -132,6 +135,9 @@ func TestSmallContentIsNotMemoised(t *testing.T) {
 	}
 	a, _ := doc.PageContentDecoded(1)
 	b, _ := doc.PageContentDecoded(2)
+	if len(a.Data) == 0 || len(b.Data) == 0 {
+		t.Fatalf("the pages decoded to %d and %d bytes", len(a.Data), len(b.Data))
+	}
 	if &a.Data[0] == &b.Data[0] {
 		t.Error("a 1 KiB stream was kept")
 	}
