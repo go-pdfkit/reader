@@ -33,7 +33,7 @@ func TestCCITTHonoursTheCallersLimitWhenRowsAreNamed(t *testing.T) {
 	n := allocated(func() { dec = DecodeRecoveringLimit(d, []byte{0, 0}, nil, 1000) })
 	if !dec.Recovered || dec.Cause == nil ||
 		!errors.Is(dec.Cause, ErrOverBudget) {
-		t.Fatalf("not refused for the limit: %+v", dec)
+		t.Fatalf("not refused for the limit: %d bytes, recovered %v, cause %v", len(dec.Data), dec.Recovered, dec.Cause)
 	}
 	// Refused BEFORE allocating: the 32 MiB result and even the 64 KiB row of
 	// pixels are never made.

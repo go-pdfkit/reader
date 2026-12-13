@@ -156,7 +156,7 @@ func TestObjStmDecodesAreChargedToTheCeiling(t *testing.T) {
 	}
 	// And the account stays shut: no further structure decodes once refused.
 	if dec := d.decodeRaw(&Stream{Dict: Dict{}, Raw: []byte("x")}, nil); !errors.Is(dec.Cause, ErrOverBudget) {
-		t.Fatalf("a document over its structure ceiling decoded again: %+v", dec)
+		t.Fatalf("a document over its structure ceiling decoded again: %d bytes, recovered %v, cause %v", len(dec.Data), dec.Recovered, dec.Cause)
 	}
 }
 

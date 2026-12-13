@@ -100,7 +100,7 @@ func TestBudgetIsEnforcedInFlightByEveryFilter(t *testing.T) {
 			dec := DecodeRecoveringBudget(streamDict(c.filter, c.parm), c.raw, nil,
 				DecodeBudget{Limit: limit, Charge: h.charge})
 			if !dec.Recovered || !errors.Is(dec.Cause, ErrOverBudget) {
-				t.Fatalf("not refused as over budget: %+v", dec)
+				t.Fatalf("not refused as over budget: %d bytes, recovered %v, cause %v", len(dec.Data), dec.Recovered, dec.Cause)
 			}
 			if int64(len(dec.Data)) > limit {
 				t.Fatalf("%d bytes returned under a limit of %d", len(dec.Data), limit)
@@ -127,7 +127,7 @@ func TestBudgetIsEnforcedInFlightByEveryFilter(t *testing.T) {
 					return nil
 				}})
 			if !dec.Recovered || !errors.Is(dec.Cause, ErrOverBudget) {
-				t.Fatalf("hook refusal not reported as over budget: %+v", dec)
+				t.Fatalf("hook refusal not reported as over budget: %d bytes, recovered %v, cause %v", len(dec.Data), dec.Recovered, dec.Cause)
 			}
 			if seen > ceiling {
 				t.Fatalf("%d bytes accepted past the hook's ceiling %d", seen, ceiling)
