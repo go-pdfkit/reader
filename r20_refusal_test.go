@@ -137,6 +137,23 @@ func TestR20HintTableKeepsTheRefusal(t *testing.T) {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// ⛔ An image filter's result is accepted whatever its length: the inline-image
+// end search must not hold it to /W*/H*/BPC's byte count, which a JPX stream
+// does not have.
+func TestR20AnImageFilterIsNotHeldToTheSampleCount(t *testing.T) {
+	if !inlineDataDecodes(Dict{"Filter": Name("JPXDecode")}, []byte("x"), 99, true) {
+		t.Fatal("an image-filter result was held to the raw sample count")
+	}
+}
+
+func TestR20ANilTrailerReachesNothing(t *testing.T) {
+	d := bareDoc(nil, nil, nil)
+	got, err := d.reachFromTrailer()
+	if err != nil || len(got) != 0 || got == nil {
+		t.Fatalf("a nil trailer reached %v, %v", got, err)
+	}
+}
+
 // ⛔ first + offset WRAPPED on a 32-bit int: an offset near the maximum became
 // a small or negative slice bound. It is now measured in int64 and refused.
 func TestR20AHugeObjectStreamOffsetIsRefusedNotWrapped(t *testing.T) {

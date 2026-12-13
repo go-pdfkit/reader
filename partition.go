@@ -736,9 +736,7 @@ func (d *Document) inheritedValues(page Ref, dict Dict) map[Name]Object {
 // the catalogue, the page tree, every page and everything they hold — which is
 // why an arbitrary work cap bit here first and nowhere else. See reach.
 func (d *Document) reachFromTrailer() (map[int]bool, error) {
-	if d.trailer == nil {
-		return map[int]bool{}, nil
-	}
+	// A nil trailer ranges over nothing, and reach of nothing is the empty set.
 	start := make([]Object, 0, len(d.trailer))
 	for key, v := range d.trailer {
 		// ⛔ /Encrypt is excluded here because a partition that reached it
