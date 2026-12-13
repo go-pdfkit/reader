@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,10 +91,29 @@ func TestWhatIsNotAUseIsNotReported(t *testing.T) {
 	}
 }
 
-func TestAnUnreadableTreeOrSourceIsAnError(t *testing.T) {
-	if _, _, err := Check(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Error("a root that does not exist was read")
+// A package imported twice is the same package: the importer keeps what it made.
+func TestTheImporterKeepsWhatItMade(t *testing.T) {
+	imp := &stubImporter{pkgs: map[string]*types.Package{}}
+	a, _ := imp.Import("example.com/x")
+	b, _ := imp.Import("example.com/x")
+	if a != b {
+		t.Error("a second import built the package again")
 	}
+}
+
+func TestAnUnreadableTreeOrSourceIsAnError(t *testing.T) {
+	func() {
+		// Without the walk's error guard the callback dereferences a nil entry;
+		// report that as the failed assertion it is.
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("a root that does not exist panicked: %v", r)
+			}
+		}()
+		if _, _, err := Check(filepath.Join(t.TempDir(), "missing")); err == nil {
+			t.Error("a root that does not exist was read")
+		}
+	}()
 	root := t.TempDir()
 	plant(t, root, "broken.go", "package p\nfunc (")
 	if _, _, err := Check(root); err == nil {
