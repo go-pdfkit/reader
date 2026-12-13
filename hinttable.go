@@ -912,7 +912,7 @@ func (d *Document) readHintTables(lin *Linearization) (*hintTables, error) {
 		return nil, fmt.Errorf("%w: the object at byte %d is a %s, not a stream",
 			errHintTable, lin.HintOffset, o.Kind())
 	}
-	dec := d.decodeRaw(s)
+	dec := d.decodeRaw(s, d.Get)
 	data := dec.Data
 	if dec.Recovered {
 		return nil, fmt.Errorf("%w: the hint stream does not decode: %v", errHintTable, dec.Cause)

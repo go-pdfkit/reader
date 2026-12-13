@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 )
 
@@ -333,6 +334,41 @@ func Operations(data []byte) ([]Operation, error) {
 func OperationsBudget(data []byte, b DecodeBudget) ([]Operation, error) {
 	s := NewContentScanner(data)
 	s.budget = b
+	return collectOperations(s, b)
+}
+
+// ContentScanner reads operations from content this document decoded, with the
+// trial decodes of its inline images bound to the document: the budget in force
+// limits each image, and every decoded byte is charged to the delivery ceiling
+// and to the budget's hook. This is the constructor for every consumer of a
+// Document; [NewContentScanner] is the unbound one, for content that has no
+// document.
+func (d *Document) ContentScanner(data []byte) *ContentScanner {
+	s := NewContentScanner(data)
+	b := d.budget
+	hook := b.Charge
+	if left := d.deliveryCeiling() - d.delivered; deliveryOn && left+1 < b.limit() {
+		b.Limit = max(left+1, 1)
+	}
+	b.Charge = func(n int64) error {
+		if deliveryOn {
+			d.delivered += n
+			if d.delivered > d.deliveryCeiling() {
+				return d.deliveryRefusal()
+			}
+		}
+		if hook != nil {
+			return hook(n)
+		}
+		return nil
+	}
+	s.budget = b
+	return s
+}
+
+// collectOperations reads every operation s yields, under the ceiling on what
+// they retain that b gives.
+func collectOperations(s *ContentScanner, b DecodeBudget) ([]Operation, error) {
 	var out []Operation
 	// The operations are all kept, so what they retain is bounded by the
 	// budget's ceiling: their operands, plus the slot each takes in the list.
@@ -540,6 +576,11 @@ func (d *Document) PageOperations(i int) ([]Operation, error) {
 	if err != nil {
 		return nil, err
 	}
-	ops, _ := OperationsBudget(data, d.budget)
+	// The refusal is reported with the operations read before it: a page cut
+	// short by the budget is not a page that was read.
+	ops, err := collectOperations(d.ContentScanner(data), d.budget)
+	if errors.Is(err, ErrOverBudget) {
+		return ops, err
+	}
 	return ops, nil
 }

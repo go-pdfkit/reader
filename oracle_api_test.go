@@ -33,6 +33,7 @@ func touch(name string) {
 // oracleExempt: exported names that take no input from the file, with why.
 var oracleExempt = map[string]string{
 	"Document.BeginOperation": "resets the delivery counter and reads nothing from the file; TestR17CeilingIsPerOperation drives it",
+	"Document.ContentScanner": "binds a scanner to the document's budget and ceiling and reads nothing itself; TestDocumentScannerChargesInlineTrialsToTheCeiling drives it over inline-image bombs",
 	"Document.HoldOperation":  "resets the delivery counter and reads nothing from the file; TestR17HoldOperationSpansItsPages drives it",
 }
 

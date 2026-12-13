@@ -88,8 +88,10 @@ func TestPageOperationsChargesInlineImagesToTheDocument(t *testing.T) {
 	}
 	h := &hook{}
 	doc.SetDecodeBudget(DecodeBudget{Limit: 2 << 20, Charge: h.charge})
-	if _, err := doc.PageOperations(1); err != nil {
-		t.Fatal(err)
+	// The scan runs into the budget, and PageOperations says so (it used to
+	// return what it had, as a page that was read).
+	if _, err := doc.PageOperations(1); !errors.Is(err, ErrOverBudget) {
+		t.Fatalf("a page past the budget read as err=%v", err)
 	}
 	if h.total < 1<<20 || h.total > 2<<20+int64(len(content)) {
 		t.Fatalf("inline trials charged %d to the document hook", h.total)

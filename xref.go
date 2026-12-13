@@ -205,7 +205,7 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 // readXrefStream reads the /Type /XRef stream form. Its own data is never
 // encrypted, so it is decoded without the document's decryptor.
 func (d *Document) readXrefStream(s *Stream) (Dict, error) {
-	dec := DecodeRecoveringBudget(s.Dict, s.Raw, nil, d.budget)
+	dec := d.decodeRaw(s, nil)
 	if dec.Recovered {
 		return nil, dec.Cause
 	}

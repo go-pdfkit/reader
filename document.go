@@ -42,6 +42,7 @@ type Document struct {
 	childRefsMemo map[int][]Ref // partition: the references each object names directly
 	holds         int           // HoldOperation scopes open; BeginOperation is a no-op while any is
 	delivered     int64         // decoded content handed to consumers, hit or miss, against deliveryCeiling
+	structural    int64         // decoded structure (xref and object streams, hint tables), for the life of the Document, against deliveryCeiling
 }
 
 // A span is the part of the file one plain object was read from.
@@ -355,7 +356,12 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	}
 	// An object stream that stops in the middle still holds whole objects in
 	// the part that did decode, and losing them loses pages.
-	dec := d.decodeRaw(s)
+	dec := d.decodeRaw(s, d.Get)
+	if dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) && len(dec.Data) == 0 {
+		// Not remembered as empty: the next lookup is refused the same way.
+		delete(d.objStms, num)
+		return objs, dec.Cause
+	}
 	if dec.Image != "" {
 		return objs, nil
 	}
@@ -519,10 +525,38 @@ func (d *Document) DecodeStreamRecoveringLimit(s *Stream, limit int64) Decoded {
 	return dec
 }
 
-// decodeRaw decodes a stream for the document's own structure (object streams,
-// hint tables), which the parse meter charges, not the delivery ceiling.
-func (d *Document) decodeRaw(s *Stream) Decoded {
-	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
+// decodeRaw decodes a stream for the document's own structure (cross-reference
+// streams, object streams, hint tables) and charges what it yields to the
+// document's structure account, bounded by the same ceiling as the content it
+// delivers: a file of N bytes costs at most deliveryFactor*N+deliveryFloor
+// decoded bytes of structure, however many sections or object streams it
+// chains. It is the ONE place a reader-internal decode happens (a test fails on
+// any other call of the package-level decoders), so no structure escapes it.
+// The decode that crosses the ceiling is cut one byte past it and comes back
+// Recovered, its Cause the ceiling's refusal ([ErrOverBudget]).
+func (d *Document) decodeRaw(s *Stream, resolve Resolver) Decoded {
+	left := d.deliveryCeiling() - d.structural
+	if left < 1 {
+		return Decoded{Recovered: true, Cause: d.structureRefusal()}
+	}
+	b := d.budget
+	asked := b.limit()
+	if left+1 < asked {
+		b.Limit = left + 1
+	}
+	dec := DecodeRecoveringBudget(s.Dict, s.Raw, resolve, b)
+	if b.limit() < asked && dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) {
+		d.structural = d.deliveryCeiling() + 1
+		return Decoded{Recovered: true, Cause: d.structureRefusal()}
+	}
+	d.structural += int64(len(dec.Data))
+	return dec
+}
+
+// structureRefusal is the error a document whose structure decodes past the
+// ceiling gives.
+func (d *Document) structureRefusal() error {
+	return fmt.Errorf("reader: the structure decoded passes %d bytes for this file: %w", d.deliveryCeiling(), ErrOverBudget)
 }
 
 // decodeCharged decodes a stream and charges what it yields to the delivery
