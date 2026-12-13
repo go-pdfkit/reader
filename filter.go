@@ -489,16 +489,42 @@ const readChunk = 32 << 10
 // failed attempt produced were real work and were charged as they came.
 func readAllMetered(r io.Reader, m *meter) ([]byte, error) {
 	m.reset()
-	var buf []byte
-	chunk := make([]byte, readChunk)
+	// The output is read into segments and joined once, so that what is allocated
+	// is about twice what is kept: an append that grows by a quarter at a time
+	// allocated five times the output for a large one, and that is the cost of a
+	// picture before anyone has used it.
+	var segs [][]byte
+	var cur []byte
+	total := 0
+	segSize := readChunk
+	finish := func() []byte {
+		switch {
+		case total == 0:
+			return nil
+		case len(segs) == 0 && len(cur) >= cap(cur)/2:
+			return cur
+		}
+		out := make([]byte, 0, total)
+		for _, s := range segs {
+			out = append(out, s...)
+		}
+		return append(out, cur...)
+	}
 	for {
 		// Read at most room+1 so that exactly-at-limit is allowed and one more
 		// byte is detected, without ever holding more than the limit.
-		want := int64(len(chunk))
+		want := int64(readChunk)
 		if room := m.room() + 1; room < want {
 			want = room
 		}
-		n, err := r.Read(chunk[:want])
+		if int64(cap(cur)-len(cur)) < want {
+			if len(cur) > 0 {
+				segs = append(segs, cur)
+			}
+			cur = make([]byte, 0, segSize)
+			segSize = min(2*segSize, 1<<20)
+		}
+		n, err := r.Read(cur[len(cur) : len(cur)+int(want)])
 		if n > 0 {
 			// The budget is judged FIRST: a damaged stream that dies one byte
 			// past the limit must not hand back a prefix over budget beside the
@@ -506,13 +532,14 @@ func readAllMetered(r io.Reader, m *meter) ([]byte, error) {
 			if gerr := m.grow(int64(n)); gerr != nil {
 				return nil, gerr
 			}
-			buf = append(buf, chunk[:n]...)
+			cur = cur[:len(cur)+n]
+			total += n
 		}
 		if err == io.EOF {
-			return buf, nil
+			return finish(), nil
 		}
 		if err != nil {
-			return buf, err
+			return finish(), err
 		}
 	}
 }

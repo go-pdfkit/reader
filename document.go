@@ -35,14 +35,21 @@ type Document struct {
 	encryptKnown  bool
 	repaired      bool
 	budget        DecodeBudget
-	acct          *parseMeter   // THE account: everything this document scans or builds from the file, together
-	spans         []span        // the plain objects already read, by start offset, for a rebuilt file
-	xrefErr       error         // the account's refusal while entries were being recorded
-	content       contentMemo   // the last large content stream decoded, for pages that share it
-	childRefsMemo map[int][]Ref // partition: the references each object names directly
-	holds         int           // HoldOperation scopes open; BeginOperation is a no-op while any is
-	delivered     int64         // decoded content handed to consumers, hit or miss, against deliveryCeiling
-	structural    int64         // decoded structure (xref and object streams, hint tables), for the life of the Document, against deliveryCeiling
+	acct          *parseMeter         // THE account: everything this document scans or builds from the file, together
+	spans         []span              // the plain objects already read, by start offset, for a rebuilt file
+	xrefErr       error               // the account's refusal while entries were being recorded
+	content       contentMemo         // the last large content stream decoded, for pages that share it
+	childRefsMemo map[int][]Ref       // partition: the references each object names directly
+	pictures      map[pictureKey]bool // pictures already decoded at the discount in this scope; a repeat is charged in full
+	holds         int                 // HoldOperation scopes open; BeginOperation is a no-op while any is
+	delivered     int64               // decoded content handed to consumers, hit or miss, against deliveryCeiling
+	structural    int64               // decoded structure (xref and object streams, hint tables), for the life of the Document, against deliveryCeiling
+}
+
+// pictureKey names a picture by where its raw bytes are held.
+type pictureKey struct {
+	first *byte
+	n     int
 }
 
 // A span is the part of the file one plain object was read from.
@@ -576,12 +583,26 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 		b.Limit = declared
 		asked = declared
 	}
+	// The discount is for the FIRST decode of a picture in a scope: a picture
+	// shared by N pages and decoded N times is N times the work, so a repeat is
+	// charged in full and the bound holds for the total, not per unique picture.
+	// The picture is known by its bytes in the file, not by the *Stream: a consumer
+	// (the renderer) rebuilds a Stream around the same Raw for every use.
+	discounted := isImage
+	if isImage && len(s.Raw) > 0 {
+		key := pictureKey{&s.Raw[0], len(s.Raw)}
+		discounted = !d.pictures[key]
+		if d.pictures == nil {
+			d.pictures = map[pictureKey]bool{}
+		}
+		d.pictures[key] = true
+	}
 	if deliveryOn {
 		left := d.deliveryCeiling() - d.delivered
 		if left < 1 {
 			return Decoded{}, d.deliveryRefusal()
 		}
-		if isImage {
+		if discounted {
 			if left <= (1<<62)/imageDiscount && left*imageDiscount+1 < b.limit() {
 				b.Limit = left*imageDiscount + 1
 			}
@@ -596,7 +617,7 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 		return Decoded{}, d.deliveryRefusal()
 	}
 	charge := int64(len(dec.Data))
-	if isImage {
+	if discounted {
 		charge = (charge + imageDiscount - 1) / imageDiscount
 	}
 	if err := d.deliver(charge, false); err != nil {
@@ -609,10 +630,12 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 // ceiling. A scan is the one legitimate content that expands far past 32:1 (a
 // clean bilevel page is 100:1 or more, a blank one thousands), and the cost of
 // a picture is bounded elsewhere: its decode is cut at the size its dictionary
-// declares (declaredImageBytes), never past the budget's own limit. A picture
-// therefore buys at most imageDiscount*ceiling bytes of work, 16 times what any
-// other stream does, and no more.
-const imageDiscount = 16
+// declares (declaredImageBytes), never past the budget's own limit. The discount
+// applies to the FIRST decode of a picture in an operation only; a repeat decode
+// of the same bytes is charged in full, so the total decoded in one operation is
+// at most imageDiscount*ceiling (plus one picture's slack), however many pages
+// share the picture.
+const imageDiscount = 2
 
 // imageDiscountOn is false only in the test that shows the discount is what
 // lets a clean scan through.
@@ -686,6 +709,7 @@ func (d *Document) declaredImageBytes(dict Dict) (int64, bool) {
 func (d *Document) BeginOperation() {
 	if d.holds == 0 {
 		d.delivered = 0
+		d.pictures = nil
 	}
 }
 
@@ -699,6 +723,7 @@ func (d *Document) BeginOperation() {
 func (d *Document) HoldOperation() (end func()) {
 	if d.holds == 0 {
 		d.delivered = 0
+		d.pictures = nil
 	}
 	d.holds++
 	released := false

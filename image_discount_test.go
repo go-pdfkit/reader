@@ -54,8 +54,32 @@ func TestACleanScanIsDelivered(t *testing.T) {
 	if ratio := w * h / len(file); ratio < 100 {
 		t.Fatalf("the fixture compresses %d:1, not past what 32:1 allowed: it measures nothing", ratio)
 	}
-	if n, err := decodeNTimes(t, doc, ref, 8); err != nil {
+	if n, err := decodeNTimes(t, doc, ref, 1); err != nil {
 		t.Fatalf("decode %d of a clean scan: %v", n+1, err)
+	}
+}
+
+// The discount is for the first decode of a picture in a scope. One picture
+// shared by N pages and decoded N times is N times the work: a repeat is charged
+// in full, so the bound holds for the TOTAL decoded, not for unique pictures.
+func TestARepeatDecodeOfAPictureIsChargedInFull(t *testing.T) {
+	const w, h = 2500, 3300
+	file, ref := imageFile(t, w, h, w, h)
+	doc, err := Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := decodeNTimes(t, doc, ref, 100)
+	if !errors.Is(err, ErrOverBudget) {
+		t.Fatalf("%d decodes of one picture: err=%v, want ErrOverBudget", n, err)
+	}
+	if total := int64(n) * w * h; total > 2*doc.deliveryCeiling() {
+		t.Fatalf("%d decodes = %d bytes decoded, past twice the ceiling %d", n, total, doc.deliveryCeiling())
+	}
+	// A new scope forgives it: the next operation is held to the same bound as the first.
+	doc.BeginOperation()
+	if n, err := decodeNTimes(t, doc, ref, 1); err != nil {
+		t.Fatalf("first decode of a new scope: n=%d err=%v", n, err)
 	}
 }
 
@@ -90,6 +114,28 @@ func TestAPictureDecodedOverAndOverIsRefused(t *testing.T) {
 	}
 	if work := int64(n) * w * h; work > imageDiscount*doc.deliveryCeiling()+w*h {
 		t.Fatalf("the picture bought %d bytes of work past a bound of %d", work, imageDiscount*doc.deliveryCeiling())
+	}
+}
+
+// The renderer wraps the same bytes in a new Stream for every use: the picture is
+// known by its bytes, so a repeat through a rebuilt Stream is a repeat all the same.
+func TestARepeatThroughARebuiltStreamIsChargedInFull(t *testing.T) {
+	const w, h = 2500, 3300
+	file, ref := imageFile(t, w, h, w, h)
+	doc, err := Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := doc.Get(ref)
+	s := o.(*Stream)
+	n := 0
+	for ; n < 100; n++ {
+		if _, _, err = doc.DecodeStream(&Stream{Dict: s.Dict, Raw: s.Raw}); err != nil {
+			break
+		}
+	}
+	if !errors.Is(err, ErrOverBudget) || int64(n)*w*h > 2*doc.deliveryCeiling() {
+		t.Fatalf("%d decodes through rebuilt streams: err=%v, want ErrOverBudget within twice the ceiling", n, err)
 	}
 }
 
