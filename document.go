@@ -425,7 +425,15 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		if err1 != nil || err2 != nil || t1.kind != tokInteger || t2.kind != tokInteger {
 			break
 		}
-		pairs = append(pairs, pair{int(t1.i), first + int(t2.i)})
+		// ⛔ first + offset is added in int64 and bounded BEFORE narrowing: on a
+		// 32-bit build first + int(t2.i) can wrap to a small positive offset.
+		// An offset outside the data is kept as -1: the pair still names its
+		// object number and is never parsed (see order below).
+		off := int64(first) + t2.i
+		if off < 0 || off > int64(len(data)) {
+			off = -1
+		}
+		pairs = append(pairs, pair{int(t1.i), int(off)})
 	}
 	// ⛔⛔ EACH BYTE OF THE DECODED STREAM IS PARSED AT MOST ONCE, AND WHAT IS
 	// BUILT FROM IT IS CHARGED. Every index pair used to name its own offset,
@@ -610,13 +618,29 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 			b.Limit = left + 1
 		}
 	}
+	// What the filters really inflated, counted as they grow: a decode the
+	// caller's own Limit refuses delivers nothing, yet it did the work, and the
+	// ceiling must see that work or a loop of refused decodes is free.
+	var inflated int64
+	hook := b.Charge
+	b.Charge = func(n int64) error {
+		inflated += n
+		if hook != nil {
+			return hook(n)
+		}
+		return nil
+	}
 	dec := DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, b)
-	if b.limit() < asked && dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) {
+	refused := dec.Recovered && errors.Is(dec.Cause, ErrOverBudget)
+	if b.limit() < asked && refused {
 		// Cut by what was left, not by what the caller asked: the ceiling's refusal.
 		d.delivered = d.deliveryCeiling() + 1
 		return Decoded{}, d.deliveryRefusal()
 	}
 	charge := int64(len(dec.Data))
+	if refused {
+		charge = max(charge, inflated)
+	}
 	if discounted {
 		charge = (charge + imageDiscount - 1) / imageDiscount
 	}

@@ -904,7 +904,7 @@ func (d *Document) readHintTables(lin *Linearization) (*hintTables, error) {
 	}
 	_, o, _, err := d.parseIndirect(d.buf[lin.HintOffset:], d.Get)
 	if err != nil {
-		return nil, fmt.Errorf("%w: the hint stream at byte %d does not parse: %v",
+		return nil, fmt.Errorf("%w: the hint stream at byte %d does not parse: %w",
 			errHintTable, lin.HintOffset, err)
 	}
 	s, ok := o.(*Stream)
@@ -915,7 +915,7 @@ func (d *Document) readHintTables(lin *Linearization) (*hintTables, error) {
 	dec := d.decodeRaw(s, d.Get)
 	data := dec.Data
 	if dec.Recovered {
-		return nil, fmt.Errorf("%w: the hint stream does not decode: %v", errHintTable, dec.Cause)
+		return nil, fmt.Errorf("%w: the hint stream does not decode: %w", errHintTable, dec.Cause)
 	}
 
 	r := &bits{b: data}

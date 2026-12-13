@@ -312,7 +312,11 @@ func (d *Document) Partition() (*Partition, error) {
 	// above all. Without this sweep those objects are absent from the
 	// partition, and an object absent from the partition is an object a
 	// layout would drop.
-	for num := range d.reachFromTrailer() {
+	trailerReach, err := d.reachFromTrailer()
+	if err != nil {
+		return nil, err
+	}
+	for num := range trailerReach {
 		if _, placed := of[num]; !placed {
 			of[num] = PartOther
 		}
@@ -591,7 +595,7 @@ func (d *Document) reachFromPage(page Ref, boundary map[int]bool) (map[int]bool,
 	for _, v := range d.inheritedAttributes(page, dict) {
 		start = append(start, v)
 	}
-	return d.reach(start, boundary), nil
+	return d.reach(start, boundary)
 }
 
 // inheritedByReference returns the inheritable keys whose inherited value IS one
@@ -731,9 +735,9 @@ func (d *Document) inheritedValues(page Ref, dict Dict) map[Name]Object {
 // ⛔ THIS IS THE LARGEST WALK IN THE PARTITION — it starts at /Root and reaches
 // the catalogue, the page tree, every page and everything they hold — which is
 // why an arbitrary work cap bit here first and nowhere else. See reach.
-func (d *Document) reachFromTrailer() map[int]bool {
+func (d *Document) reachFromTrailer() (map[int]bool, error) {
 	if d.trailer == nil {
-		return map[int]bool{}
+		return map[int]bool{}, nil
 	}
 	start := make([]Object, 0, len(d.trailer))
 	for key, v := range d.trailer {
@@ -780,7 +784,7 @@ const costPartitionEntry = 64
 // object the document names, so a layout must account for it; refusing a whole
 // document over one dangling reference would refuse files every other part of
 // this package reads happily.
-func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
+func (d *Document) reach(start []Object, boundary map[int]bool) (map[int]bool, error) {
 	seen := map[int]bool{}
 	work := append([]Object(nil), start...)
 
@@ -794,7 +798,11 @@ func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
 				continue
 			}
 			seen[v.Num] = true
-			for _, c := range d.childRefs(v) {
+			kids, err := d.childRefs(v)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range kids {
 				work = append(work, c)
 			}
 		default:
@@ -803,7 +811,7 @@ func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
 			}
 		}
 	}
-	return seen
+	return seen, nil
 }
 
 // childRefs lists the references an indirect object names through its DIRECT
@@ -811,19 +819,28 @@ func (d *Document) reach(start []Object, boundary map[int]bool) map[int]bool {
 // used to re-walk all its direct elements (a 392 KB file of 2000 pages naming one
 // 100 000-element array allocated 3 GiB); the walk of a page is now bounded by
 // the references it keeps, which the partition charges.
-func (d *Document) childRefs(r Ref) []Ref {
+//
+// ⛔ A REFUSAL IS NOT "NO KIDS". An object that does not read has none, and that
+// is memoised; an object the budget refused to read is returned as the error and
+// NOT memoised, or the next walk would take the refusal for an empty object and
+// lay the document out without what it names.
+func (d *Document) childRefs(r Ref) ([]Ref, error) {
 	if kids, ok := d.childRefsMemo[r.Num]; ok {
-		return kids
+		return kids, nil
 	}
 	var kids []Ref
-	if target, err := d.Get(r); err == nil {
+	target, err := d.Get(r)
+	switch {
+	case err == nil:
 		kids = directRefs(target)
+	case errors.Is(err, ErrOverBudget):
+		return nil, err
 	}
 	if d.childRefsMemo == nil {
 		d.childRefsMemo = map[int][]Ref{}
 	}
 	d.childRefsMemo[r.Num] = kids
-	return kids
+	return kids, nil
 }
 
 // directRefs collects the references inside o without following any of them.

@@ -270,12 +270,17 @@ func (s *ContentScanner) emit(op string, img *InlineImage, opPos int) Operation 
 	return out
 }
 
-// note keeps the first error the scan met.
+// note keeps the first error the scan met, except that a refusal (a budget or a
+// size ceiling) always replaces a syntax error noted before it: a stray ")"
+// ahead of a bomb must not hide that the bomb was refused.
 func (s *ContentScanner) note(err error) {
-	if s.err == nil {
+	if s.err == nil || (isRefusal(err) && !isRefusal(s.err)) {
 		s.err = err
 	}
 }
+
+// isRefusal reports whether err is a budget refusal and not damage.
+func isRefusal(err error) bool { return errors.Is(err, ErrOverBudget) }
 
 // inlineImage reads the dictionary after BI and the data after ID.
 func (s *ContentScanner) inlineImage() (*InlineImage, error) {

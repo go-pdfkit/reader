@@ -57,6 +57,16 @@ func TestEveryWayLinearizeRefuses(t *testing.T) {
 	})
 }
 
+// pushOK runs pushInherited on page 1 and fails the test on an error.
+func pushOK(t *testing.T, d *Document, o Object) Object {
+	t.Helper()
+	got, err := d.pushInherited(Ref{Num: 1}, o)
+	if err != nil {
+		t.Fatalf("pushInherited: %v", err)
+	}
+	return got
+}
+
 // ⛔⛔ THE INHERITED ATTRIBUTES, EVERY WAY THE WALK ENDS. pushInherited walks
 // /Parent for the nearest definition, and each of these is a shape where the
 // walk cannot continue — a page object that is not a dictionary, no parent at
@@ -66,7 +76,7 @@ func TestEveryWayLinearizeRefuses(t *testing.T) {
 func TestPushInheritedEndsItsWalk(t *testing.T) {
 	t.Run("the page is not a dictionary", func(t *testing.T) {
 		d := bareDoc(nil, nil, nil)
-		if got := d.pushInherited(Ref{Num: 1}, Integer(7)); got != Object(Integer(7)) {
+		if got := pushOK(t, d, Integer(7)); got != Object(Integer(7)) {
 			t.Errorf("a non-dictionary page was rewritten to %v", got)
 		}
 	})
@@ -77,7 +87,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 			2: Dict{"Type": Name("Pages"), "MediaBox": Array{Integer(9)}},
 		})
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}, "MediaBox": box}
-		got, _ := ToDict(d.pushInherited(Ref{Num: 1}, page))
+		got, _ := ToDict(pushOK(t, d, page))
 		if arr, _ := got["MediaBox"].(Array); len(arr) != 4 {
 			t.Errorf("the page's own MediaBox was replaced by its parent's: %v", got["MediaBox"])
 		}
@@ -86,7 +96,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 	t.Run("there is no parent", func(t *testing.T) {
 		d := bareDoc(nil, nil, nil)
 		page := Dict{"Type": Name("Page")}
-		got, _ := ToDict(d.pushInherited(Ref{Num: 1}, page))
+		got, _ := ToDict(pushOK(t, d, page))
 		if _, has := got["MediaBox"]; has {
 			t.Error("a MediaBox appeared from nowhere")
 		}
@@ -95,7 +105,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 	t.Run("the parent is not a dictionary", func(t *testing.T) {
 		d := bareDoc(nil, nil, map[int]Object{2: Integer(7)})
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
-		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["MediaBox"]; has {
+		if _, has := mustDict(t, pushOK(t, d, page))["MediaBox"]; has {
 			t.Error("a MediaBox came out of an integer")
 		}
 	})
@@ -106,7 +116,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 			3: Dict{"Type": Name("Pages")},
 		})
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
-		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["Rotate"]; has {
+		if _, has := mustDict(t, pushOK(t, d, page))["Rotate"]; has {
 			t.Error("a Rotate appeared although no ancestor defines one")
 		}
 	})
@@ -121,7 +131,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 		})
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
 		done := make(chan Object, 1)
-		go func() { done <- d.pushInherited(Ref{Num: 1}, page) }()
+		go func() { o, _ := d.pushInherited(Ref{Num: 1}, page); done <- o }()
 		select {
 		case got := <-done:
 			if _, has := mustDict(t, got)["MediaBox"]; has {
@@ -135,7 +145,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 	t.Run("the parent is missing from the file", func(t *testing.T) {
 		d := bareDoc(nil, nil, nil)
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 99}}
-		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["MediaBox"]; has {
+		if _, has := mustDict(t, pushOK(t, d, page))["MediaBox"]; has {
 			t.Error("a MediaBox came from an object that is not there")
 		}
 	})
@@ -148,8 +158,9 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 		})
 		d.account().left = 0
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
-		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["MediaBox"]; has {
-			t.Error("a MediaBox was read after the budget was spent")
+		got, err := d.pushInherited(Ref{Num: 1}, page)
+		if !errors.Is(err, ErrOverBudget) || got != nil {
+			t.Errorf("a walk the budget stopped gave %v, %v: it must be refused, not returned partial", got, err)
 		}
 	})
 
@@ -162,7 +173,7 @@ func TestPushInheritedEndsItsWalk(t *testing.T) {
 		d.buf = []byte("%PDF-1.7\n")
 		d.xref[2] = xrefEntry{kind: 'n', offset: 100000}
 		page := Dict{"Type": Name("Page"), "Parent": Ref{Num: 2}}
-		if _, has := mustDict(t, d.pushInherited(Ref{Num: 1}, page))["MediaBox"]; has {
+		if _, has := mustDict(t, pushOK(t, d, page))["MediaBox"]; has {
 			t.Error("a MediaBox came from an object that does not read")
 		}
 	})

@@ -517,6 +517,11 @@ func readAllMetered(r io.Reader, m *meter) ([]byte, error) {
 		if room := m.room() + 1; room < want {
 			want = room
 		}
+		if want < 1 {
+			// A negative limit leaves no room even for the probe byte: refuse,
+			// or the zero-length read below never advances.
+			return nil, errDecodedLimit(m.limit)
+		}
 		if int64(cap(cur)-len(cur)) < want {
 			if len(cur) > 0 {
 				segs = append(segs, cur)

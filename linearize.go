@@ -550,12 +550,15 @@ func (d *Document) emitLinearized(p *Partition, order []int, num map[int]int,
 	emit := func(old int) error {
 		o, err := d.Get(Ref{Num: old})
 		if err != nil {
-			return fmt.Errorf("%w: object %d does not read: %v",
+			return fmt.Errorf("%w: object %d does not read: %w",
 				ErrCannotLinearize, old, err)
 		}
 		switch {
 		case pageNums[old]:
-			o = d.pushInherited(Ref{Num: old}, o)
+			if o, err = d.pushInherited(Ref{Num: old}, o); err != nil {
+				return fmt.Errorf("%w: the attributes page object %d inherits do not read: %w",
+					ErrCannotLinearize, old, err)
+			}
 		case nodeNums[old]:
 			// ⛔⛔ AND THE NODE LOSES THEM, which is the half the first version
 			// missed. qpdf's warning is about the attribute being ON THE NODE,
@@ -917,10 +920,14 @@ func (d *Document) contentNumbers(p *Partition, i int) []int {
 // ⛔ The page keeps its /Parent, which still points into part 9. That is
 // correct: F.3.10 places the tree there precisely because displaying a page
 // does not need it, and the reference costs a reader nothing unless it walks up.
-func (d *Document) pushInherited(page Ref, o Object) Object {
+//
+// ⛔ A REFUSAL IS RETURNED, NOT SWALLOWED: a walk the budget stopped gives a page
+// WITHOUT the attributes it inherits, which would be written as if the file never
+// had them. An object that merely does not read still ends the walk quietly.
+func (d *Document) pushInherited(page Ref, o Object) (Object, error) {
 	dict, ok := ToDict(o)
 	if !ok {
-		return o
+		return o, nil
 	}
 	out := cloneDict(dict)
 	for _, key := range inheritablePageKeys {
@@ -942,10 +949,13 @@ func (d *Document) pushInherited(page Ref, o Object) Object {
 			seen[ref.Num] = true
 			// Every page walks its own chain: pages x depth steps, from a
 			// file whose depth and page count are both its own size.
-			if d.account().spend(costPartitionEntry) != nil {
-				break
+			if err := d.account().spend(costPartitionEntry); err != nil {
+				return nil, err
 			}
 			parent, err := d.Get(ref)
+			if errors.Is(err, ErrOverBudget) {
+				return nil, err
+			}
 			if err != nil {
 				break
 			}
@@ -960,7 +970,7 @@ func (d *Document) pushInherited(page Ref, o Object) Object {
 			at = pd["Parent"]
 		}
 	}
-	return out
+	return out, nil
 }
 
 // inheritablePageKeys are the page attributes ISO 32000-1 Table 30 lets a page
