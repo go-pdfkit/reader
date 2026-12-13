@@ -177,6 +177,16 @@ func TestAnUnresolvableSizeIsNotTrusted(t *testing.T) {
 	}
 }
 
+// With the discount off, a well-formed picture dictionary is not trusted.
+func TestDeclaredImageBytesOffTrustsNothing(t *testing.T) {
+	imageDiscountOn = false
+	defer func() { imageDiscountOn = true }()
+	d := Dict{"Subtype": Name("Image"), "Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceGray")}
+	if got, ok := (&Document{}).declaredImageBytes(d); ok || got != 0 {
+		t.Fatalf("trusted with the discount off: %d,%v", got, ok)
+	}
+}
+
 func TestDeclaredImageBytes(t *testing.T) {
 	doc := &Document{}
 	cases := []struct {
@@ -186,6 +196,9 @@ func TestDeclaredImageBytes(t *testing.T) {
 		ok   bool
 	}{
 		{"not an image", Dict{"Subtype": Name("Form")}, 0, false},
+		{"form that carries picture keys", Dict{"Subtype": Name("Form"), "Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceGray")}, 0, false},
+		{"no subtype but picture keys", Dict{"Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceGray")}, 0, false},
+		{"subtype that is not a name", Dict{"Subtype": Integer(1), "Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceGray")}, 0, false},
 		{"no size", Dict{"Subtype": Name("Image")}, 0, false},
 		{"gray 8", Dict{"Subtype": Name("Image"), "Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceGray")}, 100 + imageSlack, true},
 		{"rgb 8", Dict{"Subtype": Name("Image"), "Width": Integer(10), "Height": Integer(10), "ColorSpace": Name("DeviceRGB"), "BitsPerComponent": Integer(8)}, 300 + imageSlack, true},
