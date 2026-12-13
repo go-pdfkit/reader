@@ -354,7 +354,7 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	}
 	// An object stream that stops in the middle still holds whole objects in
 	// the part that did decode, and losing them loses pages.
-	dec := d.DecodeStreamRecovering(s)
+	dec := d.decodeRaw(s)
 	if dec.Image != "" {
 		return objs, nil
 	}
@@ -483,8 +483,15 @@ func intOr(o Object, def int64) int64 {
 // DecodeStream applies a stream's filter chain, resolving any indirect decode
 // parameters against this document. A chain that cannot be run to the end is
 // an error; [Document.DecodeStreamRecovering] salvages instead.
+//
+// What it returns is charged to the document's delivery ceiling like a page's
+// content (see [Document.BeginOperation]); past it the refusal wraps
+// [ErrOverBudget].
 func (d *Document) DecodeStream(s *Stream) ([]byte, Name, error) {
-	r := DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
+	r, err := d.decodeCharged(s, 0)
+	if err != nil {
+		return nil, "", err
+	}
 	if r.Recovered {
 		return nil, "", r.Cause
 	}
@@ -492,21 +499,73 @@ func (d *Document) DecodeStream(s *Stream) ([]byte, Name, error) {
 }
 
 // DecodeStreamRecovering applies a stream's filter chain, salvaging what it can
-// from a chain that cannot be run to the end and saying that it did so.
+// from a chain that cannot be run to the end and saying that it did so. What it
+// returns is charged to the delivery ceiling; a refusal comes back as
+// [Decoded.Recovered] with a [Decoded.Cause] that wraps [ErrOverBudget] and no
+// data.
 func (d *Document) DecodeStreamRecovering(s *Stream) Decoded {
-	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
+	return d.DecodeStreamRecoveringLimit(s, 0)
 }
 
 // DecodeStreamRecoveringLimit is [Document.DecodeStreamRecovering] refusing to
 // produce more than limit bytes from any one filter; see
 // [DecodeRecoveringLimit].
 func (d *Document) DecodeStreamRecoveringLimit(s *Stream, limit int64) Decoded {
+	dec, err := d.decodeCharged(s, limit)
+	if err != nil {
+		return Decoded{Recovered: true, Cause: err}
+	}
+	return dec
+}
+
+// decodeRaw decodes a stream for the document's own structure (object streams,
+// hint tables), which the parse meter charges, not the delivery ceiling.
+func (d *Document) decodeRaw(s *Stream) Decoded {
+	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, d.budget)
+}
+
+// decodeCharged decodes a stream and charges what it yields to the delivery
+// ceiling: a document over it decodes nothing more, and the decode that crosses
+// it is cut one byte past it, so no miss costs more than what is left. The error
+// is the ceiling's refusal and only that.
+func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 	b := d.budget
 	if limit >= 1 && limit < b.limit() {
 		b.Limit = limit
 	}
-	return DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, b)
+	asked := b.limit()
+	if deliveryOn {
+		left := d.deliveryCeiling() - d.delivered
+		if left < 1 {
+			return Decoded{}, d.deliveryRefusal()
+		}
+		if left+1 < b.limit() {
+			b.Limit = left + 1
+		}
+	}
+	dec := DecodeRecoveringBudget(s.Dict, s.Raw, d.Get, b)
+	if b.limit() < asked && dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) {
+		// Cut by what was left, not by what the caller asked: the ceiling's refusal.
+		d.delivered = d.deliveryCeiling() + 1
+		return Decoded{}, d.deliveryRefusal()
+	}
+	if err := d.deliver(int64(len(dec.Data)), false); err != nil {
+		return Decoded{}, err
+	}
+	return dec, nil
 }
+
+// BeginOperation opens a new delivery scope: the decoded bytes this document
+// has handed out so far stop counting against its ceiling, which then bounds
+// the operation that follows, not the life of the Document.
+//
+// The ceiling bounds the work one consumer can make of a file (a render of
+// every page, a merge, an extraction), so a program that keeps a Document open
+// and serves many such operations (a viewer zooming, a playground) opens one
+// scope per operation and each is held to the same bound as the first. A
+// consumer that never calls it is held to the bound for the whole life of the
+// Document, as before. Not safe for concurrent use, like the Document.
+func (d *Document) BeginOperation() { d.delivered = 0 }
 
 // Catalog returns the document catalogue the trailer's /Root names.
 func (d *Document) Catalog() (Dict, error) {

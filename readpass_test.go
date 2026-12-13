@@ -3,6 +3,7 @@ package reader
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -198,6 +199,26 @@ func TestAnInlineImageLongerThanItsContentIsNotSliced(t *testing.T) {
 	data := append(bytes.Repeat([]byte{'a'}, 100), " EI"...)
 	if end, err := inlineImageEnd(data, 0, d); err != nil || end != 100 {
 		t.Errorf("end = %d, %v; want 100", end, err)
+	}
+}
+
+// A promise near the int ceiling must not be added to the start: the sum wraps
+// negative and indexes the content with it. Without the fix (start+n <= len(b))
+// this panics.
+func TestR17AnInlinePromisePastTheIntCeilingIsNotAdded(t *testing.T) {
+	b := []byte("0123456789 EI")
+	for _, n := range []int{math.MaxInt, math.MaxInt - 5, math.MaxInt32} {
+		var end int
+		var ok bool
+		if crash := readPassPanics(func() { end, ok = promisedEnd(b, 3, n) }); crash != nil {
+			t.Fatalf("promisedEnd(n=%d) panicked: %v", n, crash)
+		}
+		if ok {
+			t.Errorf("promisedEnd(n=%d) = %d, true; the content does not hold it", n, end)
+		}
+	}
+	if end, ok := promisedEnd(b, 3, 7); !ok || end != 10 {
+		t.Errorf("promisedEnd(3, 7) = %d, %v; want 10, true", end, ok)
 	}
 }
 

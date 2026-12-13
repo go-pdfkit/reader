@@ -29,8 +29,10 @@ func inlineImageEnd(b []byte, start int, d Dict) (int, error) {
 // to the next candidate. Every trial also goes through bud.Charge, because the
 // work is real even though the output is thrown away.
 func inlineImageEndBudget(b []byte, start int, d Dict, bud DecodeBudget) (int, error) {
-	if n, ok := inlineImageDataLength(d); ok && n <= len(b)-start && eiFollows(b, start+n) {
-		return start + n, nil
+	if n, ok := inlineImageDataLength(d); ok {
+		if end, ok := promisedEnd(b, start, n); ok {
+			return end, nil
+		}
 	}
 	// Compared as int64: /L is the file's number, and converted to a 32-bit int
 	// first it can come out negative or small.
@@ -98,6 +100,18 @@ func nextEI(b []byte, start, from int, needSpace bool) (end, resume int) {
 		}
 	}
 	return -1, len(b)
+}
+
+// promisedEnd reports where an image that promises n bytes of data ends when an
+// EI follows them. n is compared with what is left, never added to start: the
+// sum of a start and a promise near the int ceiling wraps negative (on a 32-bit
+// build with a 2 GiB promise, on any build with a larger one), and a negative
+// index into the content is a panic.
+func promisedEnd(b []byte, start, n int) (int, bool) {
+	if n < 0 || start < 0 || n > len(b)-start || !eiFollows(b, start+n) {
+		return 0, false
+	}
+	return start + n, true
 }
 
 // eiFollows reports whether an EI keyword stands at i, after white-space.
