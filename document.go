@@ -569,12 +569,23 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 		b.Limit = limit
 	}
 	asked := b.limit()
+	// A picture's decode is bounded by what its own dictionary declares, so it is
+	// cut there and charged at 1/imageDiscount (see imageDiscount).
+	declared, isImage := d.declaredImageBytes(s.Dict)
+	if isImage && declared < b.limit() {
+		b.Limit = declared
+		asked = declared
+	}
 	if deliveryOn {
 		left := d.deliveryCeiling() - d.delivered
 		if left < 1 {
 			return Decoded{}, d.deliveryRefusal()
 		}
-		if left+1 < b.limit() {
+		if isImage {
+			if left <= (1<<62)/imageDiscount && left*imageDiscount+1 < b.limit() {
+				b.Limit = left*imageDiscount + 1
+			}
+		} else if left+1 < b.limit() {
 			b.Limit = left + 1
 		}
 	}
@@ -584,10 +595,80 @@ func (d *Document) decodeCharged(s *Stream, limit int64) (Decoded, error) {
 		d.delivered = d.deliveryCeiling() + 1
 		return Decoded{}, d.deliveryRefusal()
 	}
-	if err := d.deliver(int64(len(dec.Data)), false); err != nil {
+	charge := int64(len(dec.Data))
+	if isImage {
+		charge = (charge + imageDiscount - 1) / imageDiscount
+	}
+	if err := d.deliver(charge, false); err != nil {
 		return Decoded{}, err
 	}
 	return dec, nil
+}
+
+// imageDiscount is how many decoded picture bytes cost one byte of the delivery
+// ceiling. A scan is the one legitimate content that expands far past 32:1 (a
+// clean bilevel page is 100:1 or more, a blank one thousands), and the cost of
+// a picture is bounded elsewhere: its decode is cut at the size its dictionary
+// declares (declaredImageBytes), never past the budget's own limit. A picture
+// therefore buys at most imageDiscount*ceiling bytes of work, 16 times what any
+// other stream does, and no more.
+const imageDiscount = 16
+
+// imageDiscountOn is false only in the test that shows the discount is what
+// lets a clean scan through.
+var imageDiscountOn = true
+
+// imageSlack is what a picture may decode past its declared size (a predictor's
+// row tags, a trailing row) before the decode is cut.
+const imageSlack = 4096
+
+// declaredImageBytes is the size an image's dictionary says its decoded data has,
+// plus a slack, and whether the stream is an image whose dictionary says so
+// plainly enough to trust: a stream that is not an image, or has a size,
+// colour space or depth this cannot read, is charged in full.
+func (d *Document) declaredImageBytes(dict Dict) (int64, bool) {
+	if st, ok := ToName(dict.Get("Subtype")); !imageDiscountOn || !ok || st != "Image" {
+		return 0, false
+	}
+	get := func(k Name) Object {
+		o, err := d.Resolve(dict.Get(k))
+		if err != nil {
+			return nil
+		}
+		return o
+	}
+	w, ok1 := ToInt(get("Width"))
+	h, ok2 := ToInt(get("Height"))
+	if !ok1 || !ok2 || w < 1 || h < 1 || w > 1<<24 || h > 1<<24 {
+		return 0, false
+	}
+	bpc := int64(8)
+	if v, ok := ToInt(get("BitsPerComponent")); ok {
+		bpc = v
+	}
+	comps := int64(1)
+	if mask, ok := ToBool(get("ImageMask")); ok && mask {
+		bpc = 1
+	} else {
+		switch cs, _ := ToName(get("ColorSpace")); cs {
+		case "DeviceGray", "CalGray", "G":
+			comps = 1
+		case "DeviceRGB", "CalRGB", "RGB":
+			comps = 3
+		case "DeviceCMYK", "CMYK":
+			comps = 4
+		default:
+			if _, isArr := ToArray(get("ColorSpace")); !isArr {
+				return 0, false
+			}
+			comps = 4 // an array space (Indexed, ICCBased, Separation): at most 4 samples
+		}
+	}
+	if bpc < 1 || bpc > 16 {
+		return 0, false
+	}
+	row := (w*comps*bpc + 7) / 8
+	return row*h + imageSlack, true
 }
 
 // BeginOperation opens a new delivery scope: the decoded bytes this document
