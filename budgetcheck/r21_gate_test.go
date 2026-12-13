@@ -110,13 +110,16 @@ func TestR21UnselectableFileIsRefused(t *testing.T) {
 // A constraint that does not parse, a package clause that does not parse and a
 // file the build context cannot read are each an error naming the file.
 func TestR21UnreadableConstraintsAreRefused(t *testing.T) {
-	for name, src := range map[string]string{
-		"bad constraint": "//go:build (\n\npackage p\n",
-		"bad clause":     "package\n",
-		"bad import":     "package p\nimport (\n",
+	for name, c := range map[string][2]string{
+		"bad constraint": {"//go:build (\n\npackage p\n", "missing close paren"},
+		"bad clause":     {"package\n", "expected 'IDENT'"},
+		"bad import":     {"package p\nimport (\n", "x.go"},
 	} {
-		_, _, err := r21run(t, map[string]string{"x.go": src})
-		if err == nil || !strings.Contains(err.Error(), "x.go") {
+		_, _, err := r21run(t, map[string]string{"x.go": c[0]})
+		// The error is the reader's own, not the later "selected by no
+		// platform" a file that was not understood would end in.
+		if err == nil || !strings.Contains(err.Error(), "x.go") || !strings.Contains(err.Error(), c[1]) ||
+			strings.Contains(err.Error(), "selected by no platform") {
 			t.Errorf("%s: err=%v", name, err)
 		}
 	}
@@ -127,15 +130,23 @@ func TestR21UnreadableConstraintsAreRefused(t *testing.T) {
 func TestR21PlatformListFailuresAreErrors(t *testing.T) {
 	saved := distList
 	t.Cleanup(func() { distList = saved })
-	cases := map[string]func() ([]byte, error){
-		"unreadable": func() ([]byte, error) { return nil, errors.New("no go tool") },
-		"malformed":  func() ([]byte, error) { return []byte("linux/amd64\nplan9\n"), nil },
-		"empty":      func() ([]byte, error) { return []byte("\n"), nil },
+	type c struct {
+		f    func() ([]byte, error)
+		want string
 	}
-	for name, f := range cases {
-		distList = f
-		if _, _, err := r21run(t, map[string]string{"use.go": r20consumer}); err == nil {
-			t.Errorf("%s: no error", name)
+	cases := map[string]c{
+		"unreadable": {func() ([]byte, error) { return nil, errors.New("no go tool") }, "cannot be read"},
+		"malformed":  {func() ([]byte, error) { return []byte("linux/amd64\nplan9\n"), nil }, `"plan9", not os/arch`},
+		"empty":      {func() ([]byte, error) { return []byte("\n"), nil }, "names no platform"},
+	}
+	for name, k := range cases {
+		distList = k.f
+		_, _, err := r21run(t, map[string]string{"use.go": r20consumer})
+		if err == nil || !strings.Contains(err.Error(), k.want) {
+			t.Errorf("%s: err=%v", name, err)
+		}
+		if _, perr := platforms(); perr == nil || !strings.Contains(perr.Error(), k.want) {
+			t.Errorf("%s: platforms err=%v", name, perr)
 		}
 	}
 	distList = saved
