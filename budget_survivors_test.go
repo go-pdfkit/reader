@@ -106,7 +106,17 @@ func TestAnXrefStreamThatFailsMidwayIsRefused(t *testing.T) {
 func within(t *testing.T, f func()) {
 	t.Helper()
 	done := make(chan struct{})
-	go func() { f(); close(done) }()
+	go func() {
+		defer close(done)
+		defer func() {
+			// A guard that is gone makes the code after it panic; report that as
+			// the failed assertion it is, so one crash does not hide the others.
+			if r := recover(); r != nil {
+				t.Errorf("panicked: %v", r)
+			}
+		}()
+		f()
+	}()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
