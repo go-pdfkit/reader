@@ -152,6 +152,8 @@ func TestR23UnderNamesTheRootAndWhatItHolds(t *testing.T) {
 		want      bool
 	}{
 		{"/a/b", "", false},
+		// An empty root holds nothing, not even the directory "" cleans to.
+		{".", "", false},
 		{"/a/b", "/a/b", true},
 		{"/a/b/c", "/a/b", true},
 		{"/a/bc", "/a/b", false},
