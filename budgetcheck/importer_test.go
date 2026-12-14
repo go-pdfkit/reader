@@ -100,6 +100,122 @@ func TestUnreadableToolTagsAreAnError(t *testing.T) {
 	}
 }
 
+// noPanic runs f and turns a panic into a failed assertion, so a guard whose
+// deletion would crash the code after it is held by what the test asserts, not
+// by the crash.
+func noPanic(t *testing.T, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panicked instead of returning an error: %v", r)
+		}
+	}()
+	f()
+}
+
+// The tags of one platform are asked of the Go tool once per process: every
+// later Check reads them from the cache.
+func TestToolTagsAreAskedOncePerPlatform(t *testing.T) {
+	toolTagsMu.Lock()
+	saved, savedFn := toolTagsCache, goListToolTags
+	toolTagsCache = map[[2]string][]string{}
+	calls := 0
+	goListToolTags = func(string, string) ([]byte, error) { calls++; return []byte("a b"), nil }
+	toolTagsMu.Unlock()
+	defer func() {
+		toolTagsMu.Lock()
+		toolTagsCache, goListToolTags = saved, savedFn
+		toolTagsMu.Unlock()
+	}()
+	p := [2]string{"linux", "amd64"}
+	for i := 0; i < 2; i++ {
+		tags, err := toolTags(p)
+		if err != nil || strings.Join(tags, " ") != "a b" {
+			t.Fatalf("call %d: tags=%v err=%v", i, tags, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("go list ran %d times for one platform, want 1", calls)
+	}
+}
+
+// A package found once is not read again: the second lookup returns the same
+// *build.Package.
+func TestImporterFindsAPackageOnce(t *testing.T) {
+	d := depModule(t, "linux", "amd64", map[string]string{"dep/x.go": "package dep\n"})
+	a, err := d.find("m/dep", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d.find("m/dep", "")
+	if err != nil || a != b {
+		t.Fatalf("second find: same=%v err=%v", a == b, err)
+	}
+}
+
+// A package the go command cannot locate is refused with the locating error,
+// before any platform's files are read, and no directory is remembered for it.
+func TestImporterRefusesAPackageItCannotLocate(t *testing.T) {
+	d := depModule(t, "linux", "amd64", map[string]string{"dep/x.go": "package dep\n"})
+	var err error
+	noPanic(t, func() { _, _, err = d.load("m/missing", "") })
+	if err == nil || !strings.Contains(err.Error(), "m/missing") || strings.Contains(err.Error(), "under linux/amd64") {
+		t.Fatalf("err=%v", err)
+	}
+	if len(d.cache.dirs) != 0 {
+		t.Fatalf("a package that was not found has a directory: %v", d.cache.dirs)
+	}
+}
+
+// The error of a dependency's dependency reaches the importing package intact:
+// the go/build error is still what errors.As finds, not a type checker's
+// "could not import" message.
+func TestImporterKeepsTheErrorOfADeepDependency(t *testing.T) {
+	d := depModule(t, "linux", "amd64", map[string]string{
+		"a/a.go":         "package a\n\nimport _ \"m/b\"\n",
+		"b/b.go":         "package b\n\nimport _ \"m/c\"\n",
+		"c/c_windows.go": "package c\n",
+	})
+	_, err := d.Import("m/a")
+	var nogo *build.NoGoError
+	if !errors.As(err, &nogo) || !strings.Contains(err.Error(), `type-checking package "m/a" failed`) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+// Two platforms that select the same files of the same dependency share one
+// *types.Package: the cache is keyed by what makes a package, not by platform.
+func TestImporterSharesAPackageAcrossPlatforms(t *testing.T) {
+	d := depModule(t, "linux", "amd64", map[string]string{"dep/x.go": "package dep\n\nconst N = 1\n"})
+	d2 := newDepImporter(d.ctxt, d.cache)
+	a, err := d.Import("m/dep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d2.Import("m/dep")
+	if err != nil || a != b {
+		t.Fatalf("second importer: same=%v err=%v", a == b, err)
+	}
+}
+
+// A file that cannot be read, or does not parse, is an error from fileTags,
+// not a crash and not a file with no constraint.
+func TestFileTagsOfAnUnreadableFileIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	plant(t, dir, "bad.go", "not go\n")
+	for _, f := range []string{dir + "/missing.go", dir + "/bad.go"} {
+		var (
+			tags   []string
+			ignore bool
+			err    error
+		)
+		noPanic(t, func() { tags, ignore, err = fileTags(f) })
+		if err == nil || tags != nil || ignore {
+			t.Fatalf("%s: tags=%v ignore=%v err=%v", f, tags, ignore, err)
+		}
+	}
+}
+
 // A root whose absolute path cannot be made is an error: the imports would
 // otherwise be resolved from wherever the program runs.
 func TestAnUnresolvableRootIsAnError(t *testing.T) {

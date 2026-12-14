@@ -129,6 +129,10 @@ func (d *depImporter) find(path, dir string) (*build.Package, error) {
 // the go command and refuses any other ToolTags), so the directory is found with
 // them — where a package lives does not depend on the platform — and the files
 // are then selected with the platform's own tags.
+//
+// Like go/build, read returns a non-nil package beside its error, so a caller
+// that ignored the error would type-check an empty package and answer wrongly
+// rather than crash: every error test then fails on its assertion.
 func (d *depImporter) read(path, dir string) (*build.Package, error) {
 	k := [2]string{path, dir}
 	found, ok := d.cache.dirs[k]
@@ -138,14 +142,14 @@ func (d *depImporter) read(path, dir string) (*build.Package, error) {
 		loc.ToolTags = build.Default.ToolTags
 		f, err := loc.Import(path, dir, build.FindOnly)
 		if err != nil {
-			return nil, err
+			return &build.Package{ImportPath: path}, err
 		}
 		found = [2]string{f.ImportPath, f.Dir}
 		d.cache.dirs[k] = found
 	}
 	bp, err := d.ctxt.ImportDir(found[1], 0)
 	if err != nil {
-		return nil, fmt.Errorf("package %s (%s) under %s/%s: %w", found[0], found[1], d.ctxt.GOOS, d.ctxt.GOARCH, err)
+		return &build.Package{ImportPath: found[0]}, fmt.Errorf("package %s (%s) under %s/%s: %w", found[0], found[1], d.ctxt.GOOS, d.ctxt.GOARCH, err)
 	}
 	bp.ImportPath = found[0]
 	return bp, nil
