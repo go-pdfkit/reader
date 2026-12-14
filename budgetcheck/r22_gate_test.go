@@ -45,7 +45,10 @@ func F(w Wrapped, b []byte) int {
 }
 `)
 	uses, files, err := Check(dir)
-	if err != nil || len(uses) != 1 || files != 1 || !strings.HasSuffix(strings.SplitN(uses[0], ":", 2)[0], "use.go") {
+	// The position is the file's path, so on Windows it starts with a drive
+	// letter and its colon: match the file and line, never split on ':'.
+	want := filepath.Join(dir, "use.go") + ":13:9: reader.Decode"
+	if err != nil || len(uses) != 1 || files != 1 || uses[0] != want {
 		t.Fatalf("uses=%v files=%d err=%v", uses, files, err)
 	}
 }
