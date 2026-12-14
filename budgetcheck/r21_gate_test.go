@@ -131,13 +131,13 @@ func TestR21PlatformListFailuresAreErrors(t *testing.T) {
 	saved := distList
 	t.Cleanup(func() { distList = saved })
 	type c struct {
-		f    func() ([]byte, error)
+		f    func(string) ([]byte, error)
 		want string
 	}
 	cases := map[string]c{
-		"unreadable": {func() ([]byte, error) { return nil, errors.New("no go tool") }, "cannot be read"},
-		"malformed":  {func() ([]byte, error) { return []byte("linux/amd64\nplan9\n"), nil }, `"plan9", not os/arch`},
-		"empty":      {func() ([]byte, error) { return []byte("\n"), nil }, "names no platform"},
+		"unreadable": {func(string) ([]byte, error) { return nil, errors.New("no go tool") }, "cannot be read"},
+		"malformed":  {func(string) ([]byte, error) { return []byte("linux/amd64\nplan9\n"), nil }, `"plan9", not os/arch`},
+		"empty":      {func(string) ([]byte, error) { return []byte("\n"), nil }, "names no platform"},
 	}
 	for name, k := range cases {
 		distList = k.f
@@ -145,12 +145,12 @@ func TestR21PlatformListFailuresAreErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), k.want) {
 			t.Errorf("%s: err=%v", name, err)
 		}
-		if _, perr := platforms(); perr == nil || !strings.Contains(perr.Error(), k.want) {
+		if _, perr := platforms("."); perr == nil || !strings.Contains(perr.Error(), k.want) {
 			t.Errorf("%s: platforms err=%v", name, perr)
 		}
 	}
 	distList = saved
-	ps, err := platforms()
+	ps, err := platforms(".")
 	if err != nil || len(ps) < 20 {
 		t.Fatalf("platforms=%d err=%v", len(ps), err)
 	}
@@ -158,7 +158,7 @@ func TestR21PlatformListFailuresAreErrors(t *testing.T) {
 
 // The default list is the real one: the platforms the toolchain builds for.
 func TestR21PlatformListIsTheToolchains(t *testing.T) {
-	ps, err := platforms()
+	ps, err := platforms(".")
 	if err != nil {
 		t.Fatal(err)
 	}

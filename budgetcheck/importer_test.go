@@ -18,14 +18,14 @@ func depModule(t *testing.T, goos, goarch string, files map[string]string) *depI
 	for rel, src := range files {
 		plant(t, dir, rel, src)
 	}
-	tags, err := toolTags([2]string{goos, goarch})
+	tags, err := toolTags(dir, [2]string{goos, goarch})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctxt := build.Default
 	ctxt.Dir = dir
 	ctxt.GOOS, ctxt.GOARCH, ctxt.ToolTags = goos, goarch, tags
-	return newDepImporter(ctxt, newTypedCache(token.NewFileSet()))
+	return newDepImporter(ctxt, newTypedCache(token.NewFileSet(), ""))
 }
 
 func TestImporterImportResolvesLikeImportFrom(t *testing.T) {
@@ -86,8 +86,8 @@ func TestUnreadableToolTagsAreAnError(t *testing.T) {
 	plant(t, dir, "x.go", "package p\n")
 	toolTagsMu.Lock()
 	saved, savedFn := toolTagsCache, goListToolTags
-	toolTagsCache = map[[2]string][]string{}
-	goListToolTags = func(string, string) ([]byte, error) { return nil, errors.New("no go command") }
+	toolTagsCache = map[[3]string][]string{}
+	goListToolTags = func(string, string, string) ([]byte, error) { return nil, errors.New("no go command") }
 	toolTagsMu.Unlock()
 	defer func() {
 		toolTagsMu.Lock()
@@ -118,9 +118,9 @@ func noPanic(t *testing.T, f func()) {
 func TestToolTagsAreAskedOncePerPlatform(t *testing.T) {
 	toolTagsMu.Lock()
 	saved, savedFn := toolTagsCache, goListToolTags
-	toolTagsCache = map[[2]string][]string{}
+	toolTagsCache = map[[3]string][]string{}
 	calls := 0
-	goListToolTags = func(string, string) ([]byte, error) { calls++; return []byte("a b"), nil }
+	goListToolTags = func(string, string, string) ([]byte, error) { calls++; return []byte("a b"), nil }
 	toolTagsMu.Unlock()
 	defer func() {
 		toolTagsMu.Lock()
@@ -129,7 +129,7 @@ func TestToolTagsAreAskedOncePerPlatform(t *testing.T) {
 	}()
 	p := [2]string{"linux", "amd64"}
 	for i := 0; i < 2; i++ {
-		tags, err := toolTags(p)
+		tags, err := toolTags("x", p)
 		if err != nil || strings.Join(tags, " ") != "a b" {
 			t.Fatalf("call %d: tags=%v err=%v", i, tags, err)
 		}

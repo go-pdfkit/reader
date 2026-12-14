@@ -20,11 +20,41 @@ import (
 // enabled GOEXPERIMENTs and the architecture feature levels. They differ from
 // one GOARCH to another (regabiargs is on for arm64 and off for 386), so the
 // host's build.Default.ToolTags select the wrong files of internal/abi for
-// another architecture. A variable so that a test can make it unreadable.
-var goListToolTags = func(goos, goarch string) ([]byte, error) {
+// another architecture. It runs in dir, the checked tree, never in the working
+// directory. A variable so that a test can make it unreadable.
+var goListToolTags = func(dir, goos, goarch string) ([]byte, error) {
 	cmd := exec.Command("go", "list", "-f", `{{join context.ToolTags " "}}`, "unsafe")
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
 	return cmd.Output()
+}
+
+// goEnvModCache prints the module cache directory the go command uses in dir. A
+// variable so that a test can make it unreadable or point it elsewhere.
+var goEnvModCache = func(dir string) ([]byte, error) {
+	cmd := exec.Command("go", "env", "GOMODCACHE")
+	cmd.Dir = dir
+	return cmd.Output()
+}
+
+// modCache returns the module cache of the tree in dir: the packages under it are
+// published dependencies, and the others that are not the reader's are local.
+func modCache(dir string) (string, error) {
+	out, err := goEnvModCache(dir)
+	if err != nil {
+		return "", fmt.Errorf("budgetcheck: the module cache (go env GOMODCACHE) cannot be read: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// under reports whether dir is root or inside it; an empty root holds nothing.
+func under(dir, root string) bool {
+	if root == "" {
+		return false
+	}
+	root = filepath.Clean(root)
+	dir = filepath.Clean(dir)
+	return dir == root || strings.HasPrefix(dir, root+string(filepath.Separator))
 }
 
 // absPath is filepath.Abs, a variable so that a test can make the working
@@ -33,23 +63,24 @@ var absPath = filepath.Abs
 
 var (
 	toolTagsMu    sync.Mutex
-	toolTagsCache = map[[2]string][]string{}
+	toolTagsCache = map[[3]string][]string{}
 )
 
-// toolTags returns the Go tool's own tags for a platform; a list it cannot read
-// is an error, never the host's tags.
-func toolTags(p [2]string) ([]string, error) {
+// toolTags returns the Go tool's own tags for a platform, as the go command run
+// in dir gives them; a list it cannot read is an error, never the host's tags.
+func toolTags(dir string, p [2]string) ([]string, error) {
 	toolTagsMu.Lock()
 	defer toolTagsMu.Unlock()
-	if t, ok := toolTagsCache[p]; ok {
+	k := [3]string{dir, p[0], p[1]}
+	if t, ok := toolTagsCache[k]; ok {
 		return t, nil
 	}
-	out, err := goListToolTags(p[0], p[1])
+	out, err := goListToolTags(dir, p[0], p[1])
 	if err != nil {
 		return nil, fmt.Errorf("budgetcheck: the Go tool's tags for %s/%s (go list) cannot be read: %w", p[0], p[1], err)
 	}
 	t := strings.Fields(string(out))
-	toolTagsCache[p] = t
+	toolTagsCache[k] = t
 	return t, nil
 }
 
@@ -65,10 +96,30 @@ type typedCache struct {
 	pkgs map[string]*types.Package
 	// dirs maps (import path, importing dir) to (resolved import path, dir).
 	dirs map[[2]string][2]string
+	// modCache is the module cache: a dependency outside it that is not the
+	// reader's is local, and its uses are looked for like the checked ones'.
+	modCache string
+	bad      map[string]bool
+	// uses are the uses found in the local dependencies, as "file:line:col:
+	// reader.Name". A package is checked once per identity, so they are recorded
+	// when it is.
+	uses map[string]bool
 }
 
-func newTypedCache(fset *token.FileSet) *typedCache {
-	return &typedCache{fset: fset, asts: map[string]*ast.File{}, pkgs: map[string]*types.Package{}, dirs: map[[2]string][2]string{}}
+func newTypedCache(fset *token.FileSet, modCache string) *typedCache {
+	bad := map[string]bool{}
+	for _, n := range Forbidden {
+		bad[n] = true
+	}
+	return &typedCache{fset: fset, asts: map[string]*ast.File{}, pkgs: map[string]*types.Package{}, dirs: map[[2]string][2]string{},
+		modCache: modCache, bad: bad, uses: map[string]bool{}}
+}
+
+// local reports whether the uses of a dependency are looked for: it is not the
+// standard library, not in the module cache and not part of the reader.
+func (c *typedCache) local(bp *build.Package) bool {
+	return !bp.Goroot && !under(bp.Dir, c.modCache) &&
+		bp.ImportPath != ReaderPath && !strings.HasPrefix(bp.ImportPath, ReaderPath+"/")
 }
 
 // depEntry is one import path as one build context resolved it.
@@ -194,6 +245,12 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 		}
 		fmt.Fprintf(h, "%s=%s\x00", imp, k)
 	}
+	local := d.cache.local(bp)
+	mode := parser.SkipObjectResolution
+	if local {
+		// A //go:linkname is a comment.
+		mode |= parser.ParseComments
+	}
 	var parsed []*ast.File
 	for _, f := range bp.GoFiles {
 		full := filepath.Join(bp.Dir, f)
@@ -201,7 +258,7 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 		af := d.cache.asts[full]
 		if af == nil {
 			var err error
-			if af, err = parser.ParseFile(d.cache.fset, full, nil, parser.SkipObjectResolution); err != nil {
+			if af, err = parser.ParseFile(d.cache.fset, full, nil, mode); err != nil {
 				return nil, "", err
 			}
 			d.cache.asts[full] = af
@@ -222,9 +279,22 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 			}
 		},
 	}
-	p, _ := conf.Check(bp.ImportPath, d.cache.fset, parsed, nil)
+	var info *types.Info
+	if local {
+		info = &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	}
+	p, _ := conf.Check(bp.ImportPath, d.cache.fset, parsed, info)
 	if first != nil {
 		return nil, "", fmt.Errorf("type-checking package %q failed (%w)", bp.ImportPath, first)
+	}
+	if local {
+		found, err := scan(d.cache.fset, parsed, info, d.cache.bad)
+		if err != nil {
+			return nil, "", err
+		}
+		for _, u := range found {
+			d.cache.uses[u] = true
+		}
 	}
 	d.cache.pkgs[key] = p
 	return p, key, nil

@@ -28,8 +28,27 @@
 // Build constraints are honoured for EVERY GOOS/GOARCH pair `go tool dist list`
 // names, with cgo on and off, and for every combination of the custom tags the
 // tree's own constraints mention (at most maxTags per directory): a file that
-// any combination selects is examined. Only the tag "ignore", which the go
-// command never satisfies, keeps a file out.
+// any combination selects is examined. Only a constraint that REQUIRES the tag
+// "ignore" (ignore, ignore && linux...), which the go command never satisfies,
+// keeps a file out; "ignore" is never set, so a file that merely mentions it
+// (ignore || go1.99, !ignore && go1.99) must still be selected by some
+// combination or it is refused.
+//
+// The uses are looked for in the packages under root AND in every LOCAL package
+// they import: one that is neither in the module cache nor part of the reader —
+// a package under testdata, behind a symbolic link, in a nested module or in a
+// directory a replace directive points at. A wrapper that calls a forbidden
+// function there is found where it calls it. A module from the module cache is
+// a published dependency with its own gate, and its uses are not reported.
+//
+// A //go:linkname whose target is a forbidden function is a use; one that
+// names any other symbol of the reader is an error, since it reaches the
+// reader's internals past every check.
+//
+// Check reads only the tree it is given and runs the go command there, never
+// in the working directory. It runs on the caller's own source, not on a tree an
+// attacker hands it: it sets no time bound of its own, and the caller's test
+// timeout is the one that applies.
 package budgetcheck
 
 import (
@@ -64,15 +83,19 @@ var Forbidden = []string{
 }
 
 // distList is the platform list, as the Go tool prints it ("os/arch" per line).
-// A variable so that a test can make the tool unreadable.
-var distList = func() ([]byte, error) {
-	return exec.Command("go", "tool", "dist", "list").Output()
+// It runs in dir, the checked tree, so that a go.mod (or a toolchain line) of
+// the working directory plays no part. A variable so that a test can make the
+// tool unreadable.
+var distList = func(dir string) ([]byte, error) {
+	cmd := exec.Command("go", "tool", "dist", "list")
+	cmd.Dir = dir
+	return cmd.Output()
 }
 
-// platforms returns every GOOS/GOARCH pair the Go tool can build for; none, or
-// a list it cannot read, is an error.
-func platforms() ([][2]string, error) {
-	out, err := distList()
+// platforms returns every GOOS/GOARCH pair the Go tool, run in dir, can build
+// for; none, or a list it cannot read, is an error.
+func platforms(dir string) ([][2]string, error) {
+	out, err := distList(dir)
 	if err != nil {
 		return nil, fmt.Errorf("budgetcheck: the platform list (go tool dist list) cannot be read: %w", err)
 	}
@@ -90,8 +113,24 @@ func platforms() ([][2]string, error) {
 	return ps, nil
 }
 
+// requiresIgnore reports whether e is false whenever the tag "ignore" is: the
+// go command never sets it, so a file whose constraint requires it is never
+// built. A mention under a negation or beside an alternative does not count.
+func requiresIgnore(e constraint.Expr) bool {
+	switch e := e.(type) {
+	case *constraint.AndExpr:
+		return requiresIgnore(e.X) || requiresIgnore(e.Y)
+	case *constraint.OrExpr:
+		return requiresIgnore(e.X) && requiresIgnore(e.Y)
+	case *constraint.TagExpr:
+		return e.Tag == "ignore"
+	}
+	return false
+}
+
 // fileTags returns the tags a source file's build constraints mention, and
-// whether it says "ignore".
+// whether its constraint requires "ignore" (so that no build ever selects it).
+// "ignore" itself is never among the tags: it is never set.
 func fileTags(f string) (tags []string, ignore bool, err error) {
 	af, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ParseComments|parser.PackageClauseOnly)
 	if err != nil {
@@ -109,13 +148,15 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 		case *constraint.NotExpr:
 			walk(e.X)
 		case *constraint.TagExpr:
-			if e.Tag == "ignore" {
-				ignore = true
-			} else {
+			if e.Tag != "ignore" {
 				tags = append(tags, e.Tag)
 			}
 		}
 	}
+	// A //go:build line, when there is one, is the constraint and the // +build
+	// lines are not read (go/build does the same); otherwise every // +build line
+	// must hold.
+	var goBuild, plusBuild []constraint.Expr
 	for _, cg := range af.Comments {
 		// PackageClauseOnly stops the parser at the package clause, so these
 		// are the comments before it: the only place a constraint counts.
@@ -128,6 +169,20 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 				return nil, false, fmt.Errorf("%s: %w", f, perr)
 			}
 			walk(e)
+			if constraint.IsGoBuild(c.Text) {
+				goBuild = append(goBuild, e)
+			} else {
+				plusBuild = append(plusBuild, e)
+			}
+		}
+	}
+	effective := goBuild
+	if len(goBuild) == 0 {
+		effective = plusBuild
+	}
+	for _, e := range effective {
+		if requiresIgnore(e) {
+			ignore = true
 		}
 	}
 	return tags, ignore, nil
@@ -136,8 +191,10 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 // Check parses and type-checks every package under root (subpackages included,
 // test files, testdata, vendor and .git excluded) and returns one line per use
 // of a forbidden function, "file:line: reader.Name", sorted, with the number of
-// source files examined. A use is any identifier that denotes the function: a
-// call, a function value, a call through an aliased or dot import.
+// source files examined under root. A use is any identifier that denotes the
+// function: a call, a function value, a call through an aliased or dot import,
+// in a package under root or in a local package one of them imports (testdata
+// included: a package that is imported is examined wherever it lives).
 // A file that does not parse or a package that does not type-check is an error
 // naming it.
 //
@@ -173,11 +230,11 @@ func Check(root string) (uses []string, files int, err error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	bad := map[string]bool{}
-	for _, n := range Forbidden {
-		bad[n] = true
+	plats, err := platforms(modDir)
+	if err != nil {
+		return nil, 0, err
 	}
-	plats, err := platforms()
+	mc, err := modCache(modDir)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -188,11 +245,12 @@ func Check(root string) (uses []string, files int, err error) {
 	// One importer per GOOS/GOARCH/tags (cgo is off for the dependencies
 	// whatever the checked combination says), all sharing the packages whose
 	// files, sizes and imports are the same.
-	cache := newTypedCache(fset)
+	cache := newTypedCache(fset, mc)
+	bad := cache.bad
 	importers := map[string]*depImporter{}
 	tools := map[[2]string][]string{}
 	for _, p := range plats {
-		if tools[p], err = toolTags(p); err != nil {
+		if tools[p], err = toolTags(modDir, p); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -262,7 +320,7 @@ func Check(root string) (uses []string, files int, err error) {
 						af := asts[f]
 						if af == nil {
 							var perr error
-							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution); perr != nil {
+							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution|parser.ParseComments); perr != nil {
 								return nil, 0, perr
 							}
 							asts[f] = af
@@ -294,6 +352,13 @@ func Check(root string) (uses []string, files int, err error) {
 			if !counted[f] && !ignored[f] {
 				return nil, 0, fmt.Errorf("budgetcheck: %s is selected by no platform and no combination of its tags, so it cannot be examined", f)
 			}
+		}
+	}
+	// The uses found in the local packages the checked ones import.
+	for u := range cache.uses {
+		if !seen[u] {
+			seen[u] = true
+			uses = append(uses, u)
 		}
 	}
 	files = len(counted)
@@ -331,10 +396,35 @@ func checkPackage(ctxt build.Context, imp *depImporter, fset *token.FileSet, nam
 	if first != nil {
 		return nil, fmt.Errorf("budgetcheck: package %s does not type-check under %s/%s: %w", name, ctxt.GOOS, ctxt.GOARCH, first)
 	}
+	return scan(fset, parsed, info, bad)
+}
+
+// scan returns the uses of a forbidden function in files type-checked into
+// info: every identifier that denotes one, and every //go:linkname that names
+// one. A //go:linkname to any other symbol of the reader is an error.
+func scan(fset *token.FileSet, files []*ast.File, info *types.Info, bad map[string]bool) ([]string, error) {
 	var uses []string
 	for id, obj := range info.Uses {
 		if obj.Pkg() != nil && obj.Pkg().Path() == ReaderPath && bad[obj.Name()] {
 			uses = append(uses, fmt.Sprintf("%s: reader.%s", fset.Position(id.Pos()), obj.Name()))
+		}
+	}
+	for _, f := range files {
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				fields := strings.Fields(c.Text)
+				if len(fields) < 3 || fields[0] != "//go:linkname" {
+					continue
+				}
+				name, ok := strings.CutPrefix(fields[2], ReaderPath+".")
+				if !ok {
+					continue
+				}
+				if !bad[name] {
+					return nil, fmt.Errorf("budgetcheck: %s: //go:linkname to %s reaches the reader's internals past every check", fset.Position(c.Pos()), fields[2])
+				}
+				uses = append(uses, fmt.Sprintf("%s: reader.%s", fset.Position(c.Pos()), name))
+			}
 		}
 	}
 	return uses, nil
