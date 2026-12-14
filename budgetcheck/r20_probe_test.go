@@ -22,7 +22,7 @@ func F(raw []byte) { reader.Decode(nil, raw, nil) }
 
 // Control: the consumer alone is caught.
 func TestR20ProbeControl(t *testing.T) {
-	dir := t.TempDir()
+	dir := fixture(t)
 	r20write(t, dir, "use.go", r20consumer)
 	uses, files, err := Check(dir)
 	t.Logf("uses=%v files=%d err=%v", uses, files, err)
@@ -34,7 +34,7 @@ func TestR20ProbeControl(t *testing.T) {
 // A lexically-first file of another package (a generator behind a build tag)
 // names the package go/types checks; the real files are then ignored.
 func TestR20ProbeFirstFileNamesThePackage(t *testing.T) {
-	dir := t.TempDir()
+	dir := fixture(t)
 	r20write(t, dir, "aaa_gen.go", "//go:build ignore\n\npackage main\n\nfunc main() {}\n")
 	r20write(t, dir, "use.go", r20consumer)
 	uses, files, err := Check(dir)
@@ -46,7 +46,7 @@ func TestR20ProbeFirstFileNamesThePackage(t *testing.T) {
 
 // Two platform files declare the same function; both use the decoder.
 func TestR20ProbeDuplicateDecl(t *testing.T) {
-	dir := t.TempDir()
+	dir := fixture(t)
 	r20write(t, dir, "a_linux.go", r20consumer)
 	r20write(t, dir, "b_windows.go", r20consumer)
 	uses, files, err := Check(dir)
@@ -58,7 +58,7 @@ func TestR20ProbeDuplicateDecl(t *testing.T) {
 
 // A use inside a method value / embedded alias chain and a symlinked dir.
 func TestR20ProbeVarAlias(t *testing.T) {
-	dir := t.TempDir()
+	dir := fixture(t)
 	r20write(t, dir, "use.go", `package consumer
 
 import r "github.com/go-pdfkit/reader"
@@ -78,7 +78,7 @@ func F(raw []byte) { dec(nil, raw, nil) }
 // a use: the reader keeps a document's scanner bound to its ceiling at run time
 // (TestR21DocumentScannerCannotShedItsBinding), so no spelling needs a pattern.
 func TestR20ProbeScannerRebudget(t *testing.T) {
-	dir := t.TempDir()
+	dir := fixture(t)
 	r20write(t, dir, "use.go", `package consumer
 
 import "github.com/go-pdfkit/reader"

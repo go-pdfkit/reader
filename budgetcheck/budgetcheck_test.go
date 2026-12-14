@@ -4,7 +4,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +59,7 @@ func TestEveryWayToUseAForbiddenFunctionIsFound(t *testing.T) {
 		"other names": "package p\n" + imp + "func f() { _ = reader.DecodeRecoveringLimit; _ = reader.DecodeRecoveringBudget; _ = reader.DecodeStreamRecovering }\n",
 	}
 	for name, src := range cases {
-		root := t.TempDir()
+		root := fixture(t)
 		rel := "x.go"
 		if name == "subpackage" {
 			rel = filepath.Join("a", "b", "x.go")
@@ -76,28 +75,21 @@ func TestEveryWayToUseAForbiddenFunctionIsFound(t *testing.T) {
 // What is not a use is not reported: a Document method of the same name, a
 // local of the same name, tests, testdata, vendor and .git.
 func TestWhatIsNotAUseIsNotReported(t *testing.T) {
-	root := t.TempDir()
+	root := fixture(t)
 	plant(t, root, "ok.go", "package p\nimport \"github.com/go-pdfkit/reader\"\n"+
 		"func f(d *reader.Document) { _, _ = d.PageOperations(1); Decode := 1; _ = Decode }\nfunc Operations() {}\n")
 	bad := "package p\nimport \"github.com/go-pdfkit/reader\"\nvar f = reader.Decode\n"
 	plant(t, root, "x_test.go", bad)
 	plant(t, root, filepath.Join("testdata", "x.go"), bad)
-	plant(t, root, filepath.Join("vendor", "x.go"), bad)
+	// A vendor directory below the module root: one AT the root would switch
+	// the go command that resolves the imports to -mod=vendor, which needs a
+	// consistent vendor/modules.txt.
+	plant(t, root, filepath.Join("a", "vendor", "x.go"), bad)
 	plant(t, root, filepath.Join(".git", "x.go"), bad)
 	plant(t, root, filepath.Join("a", "twice.go"), "package a\nimport \"github.com/go-pdfkit/reader\"\nvar _ *reader.Document\n")
 	uses, files, err := Check(root)
 	if err != nil || len(uses) != 0 || files != 2 {
 		t.Fatalf("uses=%v files=%d err=%v", uses, files, err)
-	}
-}
-
-// A package imported twice is the same package: the importer keeps what it made.
-func TestTheImporterKeepsWhatItMade(t *testing.T) {
-	imp := &stubImporter{pkgs: map[string]*types.Package{}}
-	a, _ := imp.Import("example.com/x")
-	b, _ := imp.Import("example.com/x")
-	if a != b {
-		t.Error("a second import built the package again")
 	}
 }
 
@@ -110,11 +102,11 @@ func TestAnUnreadableTreeOrSourceIsAnError(t *testing.T) {
 				t.Errorf("a root that does not exist panicked: %v", r)
 			}
 		}()
-		if _, _, err := Check(filepath.Join(t.TempDir(), "missing")); err == nil {
+		if _, _, err := Check(filepath.Join(fixture(t), "missing")); err == nil {
 			t.Error("a root that does not exist was read")
 		}
 	}()
-	root := t.TempDir()
+	root := fixture(t)
 	plant(t, root, "broken.go", "package p\nfunc (")
 	if _, _, err := Check(root); err == nil {
 		t.Error("a source that does not parse was read")

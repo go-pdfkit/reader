@@ -20,8 +20,8 @@
 // spelling of the zero value that unbinds it, so there is nothing to match.
 //
 // A gate that cannot read refuses. A file that does not parse, a package that
-// does not type-check (beyond the references the stub importer cannot resolve
-// by design), a directory that cannot be listed, the platform list the Go tool
+// does not type-check (every import is loaded from source with its real types,
+// and no type error is tolerated), a directory that cannot be listed, the platform list the Go tool
 // cannot give, and a file that no platform and no tag selects (so that it
 // cannot be examined) are errors that name the file, never a silent pass.
 //
@@ -42,7 +42,6 @@ import (
 	"go/types"
 	"io/fs"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -141,6 +140,10 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 // call, a function value, a call through an aliased or dot import.
 // A file that does not parse or a package that does not type-check is an error
 // naming it.
+//
+// The dependencies are loaded from source under each platform's own build
+// context, with the tags the Go tool sets for it (go list), never the host's;
+// build.Default is neither read for them nor changed.
 func Check(root string) (uses []string, files int, err error) {
 	dirs := map[string][]string{}
 	err = filepath.WalkDir(root, func(p string, e fs.DirEntry, werr error) error {
@@ -162,6 +165,14 @@ func Check(root string) (uses []string, files int, err error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	// go/build resolves a module path by running the go command in ctxt.Dir,
+	// and in the caller's working directory when Dir is empty: the imports of
+	// the checked tree must be resolved from that tree's module, not from
+	// wherever the program happens to run.
+	modDir, err := absPath(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	bad := map[string]bool{}
 	for _, n := range Forbidden {
 		bad[n] = true
@@ -170,11 +181,21 @@ func Check(root string) (uses []string, files int, err error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	imp := &stubImporter{pkgs: map[string]*types.Package{}}
 	seen := map[string]bool{}
 	counted := map[string]bool{}
 	fset := token.NewFileSet()
 	asts := map[string]*ast.File{}
+	// One importer per GOOS/GOARCH/tags (cgo is off for the dependencies
+	// whatever the checked combination says), all sharing the packages whose
+	// files, sizes and imports are the same.
+	cache := newTypedCache(fset)
+	importers := map[string]*depImporter{}
+	tools := map[[2]string][]string{}
+	for _, p := range plats {
+		if tools[p], err = toolTags(p); err != nil {
+			return nil, 0, err
+		}
+	}
 	for dir, names := range dirs {
 		sort.Strings(names)
 		// The custom tags this directory's constraints mention, and the files
@@ -213,7 +234,9 @@ func Check(root string) (uses []string, files int, err error) {
 			for _, cgo := range []bool{true, false} {
 				for mask := 0; mask < 1<<len(custom); mask++ {
 					ctxt := build.Default
+					ctxt.Dir = modDir
 					ctxt.GOOS, ctxt.GOARCH, ctxt.CgoEnabled = plat[0], plat[1], cgo
+					ctxt.ToolTags = tools[plat]
 					ctxt.BuildTags = nil
 					for i, t := range custom {
 						if mask&(1<<i) != 0 {
@@ -246,8 +269,14 @@ func Check(root string) (uses []string, files int, err error) {
 						}
 						groups[af.Name.Name] = append(groups[af.Name.Name], af)
 					}
+					ikey := ctxt.GOOS + "/" + ctxt.GOARCH + "/" + strings.Join(ctxt.BuildTags, ",")
+					imp := importers[ikey]
+					if imp == nil {
+						imp = newDepImporter(ctxt, cache)
+						importers[ikey] = imp
+					}
 					for pkgName, parsed := range groups {
-						found, cerr := checkPackage(imp, fset, pkgName, parsed, bad)
+						found, cerr := checkPackage(ctxt, imp, fset, pkgName, parsed, bad)
 						if cerr != nil {
 							return nil, 0, cerr
 						}
@@ -272,29 +301,35 @@ func Check(root string) (uses []string, files int, err error) {
 	return uses, files, nil
 }
 
-// checkPackage type-checks one package and returns its uses. Any type error
-// that is not an unresolved reference into a stubbed import is returned.
-func checkPackage(imp *stubImporter, fset *token.FileSet, name string, parsed []*ast.File, bad map[string]bool) ([]string, error) {
-	dot := false
-	for _, f := range parsed {
-		for _, is := range f.Imports {
-			if is.Name != nil && is.Name.Name == "." {
-				dot = true
-			}
-		}
-	}
+// checkPackage type-checks one package against the REAL types of everything it
+// imports, loaded from source under the build context ctxt, and returns its
+// uses. Any type error at all is returned: there is no tolerance list.
+func checkPackage(ctxt build.Context, imp *depImporter, fset *token.FileSet, name string, parsed []*ast.File, bad map[string]bool) ([]string, error) {
+	// The dependencies are loaded by imp with cgo off: a cgo package of the
+	// standard library has a pure Go variant, and running the cgo tool for a
+	// platform other than the host's cannot work; a dependency that needs cgo to
+	// type-check is an error here, not a pass.
 	info := &types.Info{
 		Uses: map[*ast.Ident]types.Object{},
 	}
-	var errs []types.Error
-	conf := types.Config{Importer: imp, Error: func(e error) {
-		errs = append(errs, e.(types.Error)) // go/types reports only types.Error
-	}}
+	var first error
+	conf := types.Config{
+		// imp is shared by every package checked under the same GOOS/GOARCH/tags.
+		Importer: imp,
+		Sizes:    types.SizesFor("gc", ctxt.GOARCH),
+		// import "C" in the checked files resolves to nothing the tool can read
+		// without running cgo; the references through it are the only ones that
+		// are not checked.
+		FakeImportC: true,
+		Error: func(e error) {
+			if first == nil {
+				first = e
+			}
+		},
+	}
 	_, _ = conf.Check(name, fset, parsed, info)
-	for _, te := range errs {
-		if !stubbed(te, dot, parsed, info, imp) {
-			return nil, fmt.Errorf("budgetcheck: package %s does not type-check: %w", name, te)
-		}
+	if first != nil {
+		return nil, fmt.Errorf("budgetcheck: package %s does not type-check under %s/%s: %w", name, ctxt.GOOS, ctxt.GOARCH, first)
 	}
 	var uses []string
 	for id, obj := range info.Uses {
@@ -303,77 +338,4 @@ func checkPackage(imp *stubImporter, fset *token.FileSet, name string, parsed []
 		}
 	}
 	return uses, nil
-}
-
-// stubbed reports whether a type error is only the stub importer's doing: it
-// lies inside a statement (or a variable declaration) that names an imported
-// package, whose members the stubs do not hold and whose signatures they do not
-// state, or it is an unqualified name where a dot import stands. Any other
-// error is the tree's own and refuses the check.
-func stubbed(te types.Error, dot bool, files []*ast.File, info *types.Info, imp *stubImporter) bool {
-	if dot && strings.HasPrefix(te.Msg, "undefined: ") {
-		return true
-	}
-	var inner ast.Node
-	for _, f := range files {
-		if f.FileStart > te.Pos || te.Pos >= f.FileEnd {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch n.(type) {
-			case ast.Stmt, *ast.ValueSpec, *ast.Field, *ast.TypeSpec:
-				if n.Pos() <= te.Pos && te.Pos < n.End() {
-					inner = n
-				}
-			}
-			return n != nil && n.Pos() <= te.Pos && te.Pos < n.End()
-		})
-	}
-	if inner == nil {
-		return false
-	}
-	named := false
-	ast.Inspect(inner, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			obj := info.Uses[id]
-			if pn, ok := obj.(*types.PkgName); ok && imp.pkgs[pn.Imported().Path()] == pn.Imported() {
-				named = true
-			} else if obj != nil && imp.stubType(obj.Type()) {
-				named = true
-			}
-		}
-		return !named
-	})
-	return named
-}
-
-// stubType reports whether t is the shared signature the stub importer gave the
-// forbidden functions.
-func (s *stubImporter) stubType(t types.Type) bool { return t == types.Type(s.sig) }
-
-// stubImporter gives the reader a package that holds the forbidden functions,
-// and every other import an empty one: the
-// question is only which identifiers resolve to the reader's functions, and
-// references the stubs cannot resolve do not hide a use that resolved.
-type stubImporter struct {
-	pkgs map[string]*types.Package
-	sig  *types.Signature
-}
-
-var _ types.Importer = (*stubImporter)(nil)
-
-func (s *stubImporter) Import(p string) (*types.Package, error) {
-	if pkg, ok := s.pkgs[p]; ok {
-		return pkg, nil
-	}
-	pkg := types.NewPackage(p, path.Base(p))
-	if p == ReaderPath {
-		s.sig = types.NewSignatureType(nil, nil, nil, nil, nil, false)
-		for _, n := range Forbidden {
-			pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, n, s.sig))
-		}
-	}
-	pkg.MarkComplete()
-	s.pkgs[p] = pkg
-	return pkg, nil
 }

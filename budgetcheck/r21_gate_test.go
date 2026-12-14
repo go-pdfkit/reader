@@ -10,7 +10,7 @@ const r21head = "package consumer\n\nimport \"github.com/go-pdfkit/reader\"\n\n"
 
 func r21run(t *testing.T, files map[string]string) (uses []string, n int, err error) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := fixture(t)
 	for name, src := range files {
 		plant(t, dir, name, src)
 	}
@@ -23,7 +23,7 @@ func r21run(t *testing.T, files map[string]string) (uses []string, n int, err er
 // limit-only literal, a method value).
 func TestR21ScannerBudgetSpellingsAreNotUses(t *testing.T) {
 	bodies := map[string]string{
-		"open":     "d, _ := reader.Open(b)\n\ts := d.ContentScanner(data)\n\ts.SetDecodeBudget(reader.DecodeBudget{})",
+		"open":     "doc, _ := reader.Open(b)\n\ts := doc.ContentScanner(data)\n\ts.SetDecodeBudget(reader.DecodeBudget{})",
 		"zero var": "var z reader.DecodeBudget\n\ts := d.ContentScanner(data)\n\ts.SetDecodeBudget(z)",
 		"limit":    "s := d.ContentScanner(data)\n\ts.SetDecodeBudget(reader.DecodeBudget{Limit: 1 << 40})",
 		"method":   "s := d.ContentScanner(data)\n\tf := s.SetDecodeBudget\n\tf(reader.DecodeBudget{})",
