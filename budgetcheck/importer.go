@@ -100,10 +100,12 @@ type typedCache struct {
 	// reader's is local, and its uses are looked for like the checked ones'.
 	modCache string
 	bad      map[string]bool
-	// uses are the uses found in the local dependencies, as "file:line:col:
-	// reader.Name". A package is checked once per identity, so they are recorded
-	// when it is.
-	uses map[string]bool
+	// readerRoot is the directory of the reader's module as the checked tree
+	// resolves it, "" when it resolves none.
+	readerRoot string
+	// localDirs are the directories of the local dependencies met so far: Check
+	// checks each one like a walked directory.
+	localDirs map[string]bool
 }
 
 func newTypedCache(fset *token.FileSet, modCache string) *typedCache {
@@ -112,15 +114,66 @@ func newTypedCache(fset *token.FileSet, modCache string) *typedCache {
 		bad[n] = true
 	}
 	return &typedCache{fset: fset, asts: map[string]*ast.File{}, pkgs: map[string]*types.Package{}, dirs: map[[2]string][2]string{},
-		modCache: modCache, bad: bad, uses: map[string]bool{}}
+		modCache: modCache, bad: bad, localDirs: map[string]bool{}}
 }
 
 // local reports whether the uses of a dependency are looked for: it is not the
-// standard library, not in the module cache and not part of the reader.
+// standard library, not in the module cache and not in the reader's MODULE. The
+// module is the one whose go.mod is nearest above the package, not a prefix of
+// its import path: a module of its own declared as github.com/go-pdfkit/reader/x
+// is not the reader.
 func (c *typedCache) local(bp *build.Package) bool {
-	return !bp.Goroot && !under(bp.Dir, c.modCache) &&
-		bp.ImportPath != ReaderPath && !strings.HasPrefix(bp.ImportPath, ReaderPath+"/")
+	return !bp.Goroot && !under(bp.Dir, c.modCache) && moduleRoot(bp.Dir) != c.readerRoot
 }
+
+// moduleRoot returns the directory of the nearest go.mod at or above dir, the
+// module the go command puts a package of dir in; "" when there is none.
+func moduleRoot(dir string) string {
+	for {
+		if fi, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !fi.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// readerRoot returns the module directory of the reader as the tree in modDir
+// resolves it, "" when the tree resolves no reader: then nothing is exempt,
+// and the reader itself would be examined like any local package.
+func readerRoot(modDir string) string {
+	ctxt := build.Default
+	ctxt.Dir = modDir
+	bp, err := ctxt.Import(ReaderPath, modDir, build.FindOnly)
+	if err != nil {
+		return ""
+	}
+	return moduleRoot(bp.Dir)
+}
+
+// goFiles lists the non-test Go files of a local dependency's directory, as
+// the walk lists those of a checked one.
+func goFiles(dir string) ([]string, error) {
+	ents, err := readDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range ents {
+		n := e.Name()
+		if !e.IsDir() && strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+			names = append(names, filepath.Join(dir, n))
+		}
+	}
+	return names, nil
+}
+
+// readDir is os.ReadDir, a variable so that a test can make a dependency's
+// directory unlistable after go/build has read it.
+var readDir = os.ReadDir
 
 // depEntry is one import path as one build context resolved it.
 type depEntry struct {
@@ -245,11 +298,10 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 		}
 		fmt.Fprintf(h, "%s=%s\x00", imp, k)
 	}
-	local := d.cache.local(bp)
-	mode := parser.SkipObjectResolution
-	if local {
-		// A //go:linkname is a comment.
-		mode |= parser.ParseComments
+	if d.cache.local(bp) {
+		// Its uses are looked for by Check, under the package's own
+		// combinations; here it is only typed for the packages that import it.
+		d.cache.localDirs[bp.Dir] = true
 	}
 	var parsed []*ast.File
 	for _, f := range bp.GoFiles {
@@ -258,7 +310,7 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 		af := d.cache.asts[full]
 		if af == nil {
 			var err error
-			if af, err = parser.ParseFile(d.cache.fset, full, nil, mode); err != nil {
+			if af, err = parser.ParseFile(d.cache.fset, full, nil, parser.SkipObjectResolution); err != nil {
 				return nil, "", err
 			}
 			d.cache.asts[full] = af
@@ -279,22 +331,9 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 			}
 		},
 	}
-	var info *types.Info
-	if local {
-		info = &types.Info{Uses: map[*ast.Ident]types.Object{}}
-	}
-	p, _ := conf.Check(bp.ImportPath, d.cache.fset, parsed, info)
+	p, _ := conf.Check(bp.ImportPath, d.cache.fset, parsed, nil)
 	if first != nil {
 		return nil, "", fmt.Errorf("type-checking package %q failed (%w)", bp.ImportPath, first)
-	}
-	if local {
-		found, err := scan(d.cache.fset, parsed, info, d.cache.bad)
-		if err != nil {
-			return nil, "", err
-		}
-		for _, u := range found {
-			d.cache.uses[u] = true
-		}
 	}
 	d.cache.pkgs[key] = p
 	return p, key, nil

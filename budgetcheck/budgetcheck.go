@@ -191,10 +191,12 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 // Check parses and type-checks every package under root (subpackages included,
 // test files, testdata, vendor and .git excluded) and returns one line per use
 // of a forbidden function, "file:line: reader.Name", sorted, with the number of
-// source files examined under root. A use is any identifier that denotes the
-// function: a call, a function value, a call through an aliased or dot import,
-// in a package under root or in a local package one of them imports (testdata
-// included: a package that is imported is examined wherever it lives).
+// source files examined (those of the local dependencies included). A use is
+// any identifier that denotes the function: a call, a function value, a call
+// through an aliased or dot import, in a package under root or in a local
+// package one of them imports, directly or not (testdata included: a package
+// that is imported is examined wherever it lives, under its own build
+// constraints, as if it were under root).
 // A file that does not parse or a package that does not type-check is an error
 // naming it.
 //
@@ -202,8 +204,18 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 // context, with the tags the Go tool sets for it (go list), never the host's;
 // build.Default is neither read for them nor changed.
 func Check(root string) (uses []string, files int, err error) {
+	// go/build resolves a module path by running the go command in ctxt.Dir,
+	// and in the caller's working directory when Dir is empty: the imports of
+	// the checked tree must be resolved from that tree's module, not from
+	// wherever the program happens to run. The tree is walked by its absolute
+	// path, the one go/build gives the local dependencies, so that a package
+	// both walked and imported is checked once.
+	modDir, err := absPath(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	dirs := map[string][]string{}
-	err = filepath.WalkDir(root, func(p string, e fs.DirEntry, werr error) error {
+	err = filepath.WalkDir(modDir, func(p string, e fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
@@ -219,14 +231,6 @@ func Check(root string) (uses []string, files int, err error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, 0, err
-	}
-	// go/build resolves a module path by running the go command in ctxt.Dir,
-	// and in the caller's working directory when Dir is empty: the imports of
-	// the checked tree must be resolved from that tree's module, not from
-	// wherever the program happens to run.
-	modDir, err := absPath(root)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -246,6 +250,7 @@ func Check(root string) (uses []string, files int, err error) {
 	// whatever the checked combination says), all sharing the packages whose
 	// files, sizes and imports are the same.
 	cache := newTypedCache(fset, mc)
+	cache.readerRoot = readerRoot(modDir)
 	bad := cache.bad
 	importers := map[string]*depImporter{}
 	tools := map[[2]string][]string{}
@@ -254,7 +259,9 @@ func Check(root string) (uses []string, files int, err error) {
 			return nil, 0, err
 		}
 	}
-	for dir, names := range dirs {
+	// checkDir checks one directory's non-test files under every platform, cgo
+	// on and off, and every combination of the custom tags THEY mention.
+	checkDir := func(dir string, names []string) error {
 		sort.Strings(names)
 		// The custom tags this directory's constraints mention, and the files
 		// that say "ignore" (which no combination selects).
@@ -263,7 +270,7 @@ func Check(root string) (uses []string, files int, err error) {
 		for _, f := range names {
 			tags, ignore, terr := fileTags(f)
 			if terr != nil {
-				return nil, 0, terr
+				return terr
 			}
 			ignored[f] = ignore
 			for _, t := range tags {
@@ -285,7 +292,7 @@ func Check(root string) (uses []string, files int, err error) {
 		}
 		sort.Strings(custom)
 		if len(custom) > maxTags {
-			return nil, 0, fmt.Errorf("budgetcheck: %s mentions %d custom build tags (%s), more than the %d whose combinations are checked", dir, len(custom), strings.Join(custom, " "), maxTags)
+			return fmt.Errorf("budgetcheck: %s mentions %d custom build tags (%s), more than the %d whose combinations are checked", dir, len(custom), strings.Join(custom, " "), maxTags)
 		}
 		checked := map[string]bool{}
 		for _, plat := range plats {
@@ -321,7 +328,7 @@ func Check(root string) (uses []string, files int, err error) {
 						if af == nil {
 							var perr error
 							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution|parser.ParseComments); perr != nil {
-								return nil, 0, perr
+								return perr
 							}
 							asts[f] = af
 						}
@@ -336,7 +343,7 @@ func Check(root string) (uses []string, files int, err error) {
 					for pkgName, parsed := range groups {
 						found, cerr := checkPackage(ctxt, imp, fset, pkgName, parsed, bad)
 						if cerr != nil {
-							return nil, 0, cerr
+							return cerr
 						}
 						for _, u := range found {
 							if !seen[u] {
@@ -350,15 +357,47 @@ func Check(root string) (uses []string, files int, err error) {
 		}
 		for _, f := range names {
 			if !counted[f] && !ignored[f] {
-				return nil, 0, fmt.Errorf("budgetcheck: %s is selected by no platform and no combination of its tags, so it cannot be examined", f)
+				return fmt.Errorf("budgetcheck: %s is selected by no platform and no combination of its tags, so it cannot be examined", f)
 			}
 		}
+		return nil
 	}
-	// The uses found in the local packages the checked ones import.
-	for u := range cache.uses {
-		if !seen[u] {
-			seen[u] = true
-			uses = append(uses, u)
+	walked := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		walked = append(walked, dir)
+	}
+	sort.Strings(walked)
+	done := map[string]bool{}
+	for _, dir := range walked {
+		done[dir] = true
+		if err := checkDir(dir, dirs[dir]); err != nil {
+			return nil, 0, err
+		}
+	}
+	// Every local package the checked ones import, directly or not, is checked
+	// as if it were walked: under its OWN tags, every platform and cgo on and
+	// off, never only under the combinations of the package that imports it. A
+	// package found while checking one is checked in turn.
+	for {
+		var next []string
+		for dir := range cache.localDirs {
+			if !done[dir] {
+				next = append(next, dir)
+			}
+		}
+		if len(next) == 0 {
+			break
+		}
+		sort.Strings(next)
+		for _, dir := range next {
+			done[dir] = true
+			names, lerr := goFiles(dir)
+			if lerr != nil {
+				return nil, 0, lerr
+			}
+			if err := checkDir(dir, names); err != nil {
+				return nil, 0, err
+			}
 		}
 	}
 	files = len(counted)
