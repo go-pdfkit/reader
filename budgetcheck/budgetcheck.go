@@ -378,17 +378,17 @@ func Check(root string) (uses []string, files int, err error) {
 	// as if it were walked: under its OWN tags, every platform and cgo on and
 	// off, never only under the combinations of the package that imports it. A
 	// package found while checking one is checked in turn.
-	for {
+	pending := func() []string {
 		var next []string
 		for dir := range cache.localDirs {
 			if !done[dir] {
 				next = append(next, dir)
 			}
 		}
-		if len(next) == 0 {
-			break
-		}
 		sort.Strings(next)
+		return next
+	}
+	for next := pending(); len(next) > 0; next = pending() {
 		for _, dir := range next {
 			done[dir] = true
 			names, lerr := goFiles(dir)

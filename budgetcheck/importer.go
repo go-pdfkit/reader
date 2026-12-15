@@ -127,31 +127,38 @@ func (c *typedCache) local(bp *build.Package) bool {
 }
 
 // moduleRoot returns the directory of the nearest go.mod at or above dir, the
-// module the go command puts a package of dir in; "" when there is none.
+// module the go command puts a package of dir in; "" when there is none, and
+// for an empty dir, which names no directory. The climb ends when Dir no longer
+// moves (the root, or "."): the bound is the loop's own condition, so that no
+// statement can be taken out of it to make it climb forever.
 func moduleRoot(dir string) string {
-	for {
+	for prev := ""; dir != prev; prev, dir = dir, filepath.Dir(dir) {
 		if fi, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !fi.IsDir() {
 			return dir
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
 	}
+	return ""
 }
 
 // readerRoot returns the module directory of the reader as the tree in modDir
 // resolves it, "" when the tree resolves no reader: then nothing is exempt,
-// and the reader itself would be examined like any local package.
+// and the reader itself would be examined like any local package. go/build
+// returns a partly filled package with its error, Dir included: a failed
+// resolution is never read for a directory.
 func readerRoot(modDir string) string {
 	ctxt := build.Default
 	ctxt.Dir = modDir
-	bp, err := ctxt.Import(ReaderPath, modDir, build.FindOnly)
+	bp, err := importReader(&ctxt, modDir)
 	if err != nil {
 		return ""
 	}
 	return moduleRoot(bp.Dir)
+}
+
+// importReader resolves ReaderPath from modDir, a variable so that a test can
+// make the resolution fail with a directory filled in.
+var importReader = func(ctxt *build.Context, modDir string) (*build.Package, error) {
+	return ctxt.Import(ReaderPath, modDir, build.FindOnly)
 }
 
 // goFiles lists the non-test Go files of a local dependency's directory, as
