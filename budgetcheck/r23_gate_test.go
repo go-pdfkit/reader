@@ -5,9 +5,31 @@ import (
 	"go/build/constraint"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// A directory the walk cannot list is an error naming it, never a tree with
+// fewer files: the use hidden inside it would otherwise go unseen, and the
+// rest of the tree would answer "no use" (budgetcheck.go, the walk's guard).
+func TestR23AnUnlistableDirectoryIsAnError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("file modes do not deny the reader here")
+	}
+	dir := fixture(t)
+	plant(t, dir, "clean.go", "package p\n")
+	plant(t, dir, "hidden/x.go", "package hidden\nimport \"github.com/go-pdfkit/reader\"\nvar _ = reader.Decode\n")
+	hidden := filepath.Join(dir, "hidden")
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	uses, _, err := Check(dir)
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "hidden") {
+		t.Fatalf("uses=%v err=%v, want the walk's permission error naming hidden", uses, err)
+	}
+}
 
 // r23wrap is a local package that hands the reader's raw decoder to whoever
 // imports it: the use is in the wrapper, the caller only names wrap.D.
