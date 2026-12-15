@@ -902,19 +902,20 @@ func (d *Document) readHintTables(lin *Linearization) (*hintTables, error) {
 		return nil, fmt.Errorf("%w: /H puts the hint stream at byte %d of a %d-byte file",
 			errHintTable, lin.HintOffset, len(d.buf))
 	}
-	_, o, _, err := ParseIndirectObject(d.buf[lin.HintOffset:], d.Get)
+	_, o, _, err := d.parseIndirect(d.buf[lin.HintOffset:], d.Get)
 	if err != nil {
-		return nil, fmt.Errorf("%w: the hint stream at byte %d does not parse: %v",
+		return nil, fmt.Errorf("%w: the hint stream at byte %d does not parse: %w",
 			errHintTable, lin.HintOffset, err)
 	}
 	s, ok := o.(*Stream)
 	if !ok {
-		return nil, fmt.Errorf("%w: the object at byte %d is a %s, not a stream",
-			errHintTable, lin.HintOffset, o.Kind())
+		return nil, fmt.Errorf("%w: the object at byte %d is %T, not a stream",
+			errHintTable, lin.HintOffset, o)
 	}
-	data, _, err := d.DecodeStream(s)
-	if err != nil {
-		return nil, fmt.Errorf("%w: the hint stream does not decode: %v", errHintTable, err)
+	dec := d.decodeRaw(s, d.Get)
+	data := dec.Data
+	if dec.Recovered {
+		return nil, fmt.Errorf("%w: the hint stream does not decode: %w", errHintTable, dec.Cause)
 	}
 
 	r := &bits{b: data}

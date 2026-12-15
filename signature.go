@@ -5,7 +5,9 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
+	"sync/atomic"
 )
 
 // Reading digital signatures (ISO 32000-1 §12.8). This file finds the
@@ -243,6 +245,8 @@ type sigWalk struct {
 	// byDict holds the signature read from each /V reference, so that N fields
 	// pointing at one dictionary cost one read, not N.
 	byDict map[Ref]Signature
+	// direct holds the signature read from each direct /V dictionary, by identity.
+	direct map[uintptr]Signature
 	// endobjs holds the offset of every "endobj" in the file, ascending, built
 	// once on first need: the positional checks of N dictionaries in one object
 	// are then N binary searches, not N scans of that object (16 000 fields in
@@ -253,6 +257,8 @@ type sigWalk struct {
 	// decoded so far, against maxGapBytes.
 	gaps     map[[4]int64]*gapRead
 	gapBytes int
+	// nameBytes is the text of every qualified name and key built so far.
+	nameBytes int64
 }
 
 // maxGapBytes bounds the bytes all the gaps of one document decode to together.
@@ -304,6 +310,12 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	}
 	name := prefix
 	if t, ok := TextString(w.resolved(dict.Get("T"))); ok && t != "" {
+		// ⛔ A qualified name is a COPY of its parent's, once per leaf: a 100 KB
+		// parent /T with 2000 leaves is 200 MB from a 200 KB file. Every string
+		// made here is charged, against one bound for the whole walk.
+		if err := w.spendName(len(name) + 1 + len(t)); err != nil {
+			return err
+		}
 		if name != "" {
 			name += "."
 		}
@@ -334,6 +346,10 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 	// A field with several widget annotations as /Kids reaches its one /V once
 	// per widget; it is one signature.
 	if r, isRef := v.(Ref); isRef {
+		// The key is another copy of the name, and it is kept.
+		if err := w.spendName(len(name) + 24); err != nil {
+			return err
+		}
 		key := name + "|" + r.String()
 		if w.emitted[key] {
 			return nil
@@ -350,8 +366,33 @@ func (w *sigWalk) node(o Object, prefix string, ft Name, v Object, vh holder, h 
 		w.out = append(w.out, s)
 		return nil
 	}
-	w.out = append(w.out, w.signature(name, sd, vh2))
+	// ⛔ A DIRECT /V inherited by N direct kids is one dictionary: the gap was
+	// compared with its /Contents once per kid. It is judged once, and each kid
+	// takes the verdict under its own field name.
+	key := reflect.ValueOf(sd).Pointer()
+	s, done := w.direct[key]
+	if !done {
+		s = w.signature(name, sd, vh2)
+		if w.direct == nil {
+			w.direct = map[uintptr]Signature{}
+		}
+		w.direct[key] = s
+	}
+	s.Field = name
+	w.out = append(w.out, s)
 	return nil
+}
+
+// spendName charges n bytes of field-name text against the walk's own bound.
+func (w *sigWalk) spendName(n int) error {
+	// Names get a bound of their own, in proportion to the FILE (a name is built
+	// from text the file holds, so honest forms need a small multiple of it),
+	// and every byte is also drawn from the document's account.
+	w.nameBytes += int64(n)
+	if w.nameBytes > 1<<20+4*int64(len(w.d.buf)) {
+		return fmt.Errorf("%w: the field names are longer than the file warrants", ErrOverBudget)
+	}
+	return w.d.account().spend(int64(n))
 }
 
 // resolved follows references; what cannot be followed is nil, which every To*
@@ -376,9 +417,13 @@ func (w *sigWalk) signature(field string, sd Dict, h holder) Signature {
 		s.Err = fmt.Errorf("%w: the signature dictionary has no /ByteRange array", ErrByteRange)
 		return s
 	}
-	// The array is as long as the file made it, so at most half the file's size
-	// in entries: no bound of its own is needed, and checkByteRange refuses any
-	// length but four.
+	// ⛔ Refused BEFORE the copy: one shared indirect array of N entries named by
+	// M fields would otherwise cost M*N*8 bytes, retained and uncharged.
+	// checkByteRange refuses any length but four anyway.
+	if len(arr) != 4 {
+		s.Err = fmt.Errorf("%w: %d numbers: exactly two ranges are accepted, with one gap for the /Contents", ErrByteRange, len(arr))
+		return s
+	}
 	s.ByteRange = make([]int64, len(arr))
 	for i, e := range arr {
 		// Direct integers only: Table 252 has every value of a signature
@@ -466,6 +511,7 @@ func (d *Document) gap(br []int64) (contents []byte, r [2][2]int, err error) {
 // or in an object stream) in a file that is not encrypted, or whose tail the
 // second range (ending at end) leaves out.
 func (d *Document) checkContentsObject(sd Dict, h holder, contents []byte, gapStart, end int, endobjs func() []int) (signed bool, err error) {
+	contentsCompared.Add(1)
 	if d.decrypt == nil {
 		parsed, ok := ToString(sd.Get("Contents"))
 		if !ok {
@@ -508,6 +554,10 @@ func (d *Document) checkContentsObject(sd Dict, h holder, contents []byte, gapSt
 }
 
 var endobj = []byte("endobj")
+
+// contentsCompared counts the checks of a gap against a dictionary's /Contents,
+// so a test can say how many a document costs (one per distinct dictionary).
+var contentsCompared atomic.Int64
 
 // endobjOffsets returns the offset of every "endobj" in the file, ascending,
 // indexing the file on the first call. "endobj" cannot overlap itself, so one

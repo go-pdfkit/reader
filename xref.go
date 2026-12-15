@@ -32,7 +32,7 @@ func (d *Document) findStartxref() (int64, error) {
 	if i < 0 {
 		return 0, fmt.Errorf("reader: no startxref in the last %d bytes", startxrefWindow)
 	}
-	l := &lexer{buf: d.buf, pos: from + i + len("startxref")}
+	l := newLexer(d.buf, from+i+len("startxref"), d.account())
 	t, err := l.next()
 	if err != nil {
 		return 0, err
@@ -100,7 +100,7 @@ func (d *Document) setEntry(num int, e xrefEntry) {
 	if num < 0 {
 		return
 	}
-	if _, ok := d.xref[num]; !ok {
+	if _, ok := d.xref[num]; !ok && d.recordXref() {
 		d.xref[num] = e
 	}
 }
@@ -111,15 +111,15 @@ func (d *Document) readXrefSection(off int64) (Dict, error) {
 	if off < 0 || off >= int64(len(d.buf)) {
 		return nil, fmt.Errorf("reader: cross-reference offset %d is outside the file", off)
 	}
-	l := &lexer{buf: d.buf, pos: int(off)}
+	l := newLexer(d.buf, int(off), d.account())
 	t, err := l.next()
 	if err != nil {
 		return nil, err
 	}
 	if t.kind == tokKeyword && string(t.text) == "xref" {
-		return d.readXrefTable(l)
+		return d.readXrefTable(&l)
 	}
-	_, obj, _, err := ParseIndirectObject(d.buf[off:], nil)
+	_, obj, _, err := d.parseIndirect(d.buf[off:], nil)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +134,7 @@ func (d *Document) readXrefSection(off int64) (Dict, error) {
 // consumed, up to and including its trailer dictionary.
 func (d *Document) readXrefTable(l *lexer) (Dict, error) {
 	p := &parser{lex: *l}
+	defer func() { d.acct.flush() }() //nolint:errcheck // the account keeps its own refusal; the loop's errors carry it
 	for {
 		save := p.lex.pos
 		t, err := p.lex.next()
@@ -154,7 +155,10 @@ func (d *Document) readXrefTable(l *lexer) (Dict, error) {
 		if t.kind != tokInteger {
 			return nil, &SyntaxError{t.pos, "a cross-reference subsection header was expected"}
 		}
-		start := int(t.i)
+		start, ok := fitInt(t.i)
+		if !ok {
+			return nil, &SyntaxError{t.pos, "a cross-reference subsection starts past what an int holds"}
+		}
 		count, err := p.expectUint("a subsection entry count")
 		if err != nil {
 			return nil, err
@@ -190,8 +194,8 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 	if t3.kind != tokKeyword || len(t3.text) != 1 || (t3.text[0] != 'n' && t3.text[0] != 'f') {
 		return &SyntaxError{t3.pos, "a cross-reference entry must end in n or f"}
 	}
-	if t3.text[0] == 'n' {
-		d.setEntry(num, xrefEntry{kind: 'n', offset: t1.i, gen: int(t2.i)})
+	if gen, ok := fitInt(t2.i); t3.text[0] == 'n' && ok {
+		d.setEntry(num, xrefEntry{kind: 'n', offset: t1.i, gen: gen})
 		return nil
 	}
 	d.setEntry(num, xrefEntry{kind: 'f'})
@@ -201,10 +205,11 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 // readXrefStream reads the /Type /XRef stream form. Its own data is never
 // encrypted, so it is decoded without the document's decryptor.
 func (d *Document) readXrefStream(s *Stream) (Dict, error) {
-	data, img, err := Decode(s.Dict, s.Raw, nil)
-	if err != nil {
-		return nil, err
+	dec := d.decodeRaw(s, nil)
+	if dec.Recovered {
+		return nil, dec.Cause
 	}
+	data, img := dec.Data, dec.Image
 	if img != "" {
 		return nil, fmt.Errorf("reader: the cross-reference stream is filtered as an image")
 	}
@@ -240,11 +245,15 @@ func (d *Document) readXrefStream(s *Stream) (Dict, error) {
 
 // storeXrefStreamEntry turns one decoded row into an entry.
 func (d *Document) storeXrefStreamEntry(num int, f1, f2, f3 int64) {
-	switch f1 {
-	case 1:
-		d.setEntry(num, xrefEntry{kind: 'n', offset: f2, gen: int(f3)})
-	case 2:
-		d.setEntry(num, xrefEntry{kind: 'o', strmNum: int(f2), strmIdx: int(f3)})
+	// A field wider than an int on this platform names nothing it could hold:
+	// the entry is free, not a wrapped number.
+	gen, genOK := fitInt(f3)
+	strm, strmOK := fitInt(f2)
+	switch {
+	case f1 == 1 && genOK:
+		d.setEntry(num, xrefEntry{kind: 'n', offset: f2, gen: gen})
+	case f1 == 2 && genOK && strmOK:
+		d.setEntry(num, xrefEntry{kind: 'o', strmNum: strm, strmIdx: gen})
 	default:
 		d.setEntry(num, xrefEntry{kind: 'f'})
 	}
@@ -276,7 +285,11 @@ func xrefIndex(d Dict) ([]int, error) {
 		if !ok || size < 0 {
 			return nil, fmt.Errorf("reader: the cross-reference stream has neither /Index nor /Size")
 		}
-		return []int{0, int(size)}, nil
+		n, ok := fitInt(size)
+		if !ok {
+			return nil, fmt.Errorf("reader: /Size is past what an int holds")
+		}
+		return []int{0, n}, nil
 	}
 	out := make([]int, 0, len(arr))
 	for _, e := range arr {
@@ -284,9 +297,23 @@ func xrefIndex(d Dict) ([]int, error) {
 		if !ok || n < 0 {
 			return nil, fmt.Errorf("reader: /Index holds a value that is not a count")
 		}
-		out = append(out, int(n))
+		v, ok := fitInt(n)
+		if !ok {
+			return nil, fmt.Errorf("reader: /Index holds a value past what an int holds")
+		}
+		out = append(out, v)
 	}
 	return out, nil
+}
+
+// fitInt converts n to an int, or says that it does not fit: on a 32-bit
+// platform int(n) of a larger value wraps, and a wrapped number is another
+// object's number. intCeiling is a variable so a 64-bit test can lower it.
+func fitInt(n int64) (int, bool) {
+	if n > intCeiling || n < -intCeiling-1 {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // xrefField reads one big-endian field of the given width, or its default when

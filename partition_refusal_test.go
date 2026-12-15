@@ -695,7 +695,7 @@ func TestANodeThatIsNotADictionaryIsSkipped(t *testing.T) {
 // package reads happily.
 func TestReachKeepsAReferenceThatDoesNotResolve(t *testing.T) {
 	d := bareDoc(Dict{}, nil, nil)
-	got := d.reach([]Object{Ref{Num: 42}}, nil)
+	got, _ := d.reach([]Object{Ref{Num: 42}}, nil)
 	if !got[42] {
 		t.Error("a reference that does not resolve was dropped from the reach set")
 	}
@@ -713,7 +713,7 @@ func TestReachEntersDictionariesArraysAndStreamDictionaries(t *testing.T) {
 		3: &Stream{Dict: Dict{"Length": Ref{Num: 4}}, Raw: []byte("x")},
 		4: Integer(1),
 	})
-	got := d.reach([]Object{Ref{Num: 1}}, nil)
+	got, _ := d.reach([]Object{Ref{Num: 1}}, nil)
 	for _, num := range []int{1, 2, 3, 4} {
 		if !got[num] {
 			t.Errorf("object %d was not reached, so one of the shapes is not entered", num)
@@ -730,7 +730,7 @@ func TestReachDoesNotEnterTheBoundary(t *testing.T) {
 		2: Dict{"Deep": Ref{Num: 3}},
 		3: Integer(1),
 	})
-	got := d.reach([]Object{Ref{Num: 1}}, map[int]bool{2: true})
+	got, _ := d.reach([]Object{Ref{Num: 1}}, map[int]bool{2: true})
 	if got[2] {
 		t.Error("the boundary object itself was placed in the reach set")
 	}
@@ -790,7 +790,7 @@ func TestALargeDocumentIsPartitionedRatherThanRefused(t *testing.T) {
 // one this package already reads.
 func TestReachFromATrailerlessDocumentIsEmpty(t *testing.T) {
 	d := bareDoc(nil, nil, nil)
-	got := d.reachFromTrailer()
+	got, _ := d.reachFromTrailer()
 	if len(got) != 0 {
 		t.Errorf("it reached %d object(s) with no trailer to reach them from", len(got))
 	}
@@ -806,7 +806,7 @@ func TestTheTrailerWalkDoesNotReachTheEncryptionDictionary(t *testing.T) {
 		1: Dict{"Type": Name("Catalog")},
 		9: Dict{"Filter": Name("Standard")},
 	})
-	got := d.reachFromTrailer()
+	got, _ := d.reachFromTrailer()
 	if got[9] {
 		t.Error("the encryption dictionary was placed in part 9, where F.3.5 requires part 4")
 	}

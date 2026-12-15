@@ -174,6 +174,12 @@ func checkGroupLengths(b []byte, d *Document, lin *Linearization, t *hintTables,
 func spanLength(b []byte, d *Document, lin *Linearization, first, count int) (int, bool, error) {
 	total := 0
 	for k := 0; k < count; k++ {
+		// Hint entries may name overlapping spans, so the sum of their counts
+		// is not bounded by the file: every object measured is drawn from the
+		// document's account.
+		if err := d.account().spend(costPartitionEntry); err != nil {
+			return 0, false, err
+		}
 		e, ok := d.xref[first+k]
 		if !ok {
 			return 0, false, fmt.Errorf("%w: a hint table measures object %d, which the "+
@@ -184,6 +190,9 @@ func spanLength(b []byte, d *Document, lin *Linearization, first, count int) (in
 		}
 		n, err := objectExtent(b, int(e.offset), first+k)
 		if err != nil {
+			return 0, false, err
+		}
+		if err := d.account().spend(int64(n)); err != nil {
 			return 0, false, err
 		}
 		total += n
