@@ -23,7 +23,10 @@
 // does not type-check (every import is loaded from source with its real types,
 // and no type error is tolerated), a directory that cannot be listed, the platform list the Go tool
 // cannot give, and a file that no platform and no tag selects (so that it
-// cannot be examined) are errors that name the file, never a silent pass.
+// cannot be examined) are errors that name the file, never a silent pass. So is
+// a dependency made only of files that import "C": dependencies are loaded with
+// cgo off, even for the combinations that have it on, and such a tree is refused
+// although go build accepts it.
 //
 // Build constraints are honoured for EVERY GOOS/GOARCH pair `go tool dist list`
 // names, with cgo on and off, and for every combination of the custom tags the
@@ -40,8 +43,10 @@
 // directory a replace directive points at. A wrapper that calls a forbidden
 // function there is found where it calls it. A module from the module cache is
 // a published dependency with its own gate, and its uses are not reported; the
-// same module copied under vendor is a local package, and is examined. Which
-// module a package belongs to is the go command's answer.
+// same module copied under vendor is made of local packages, which are examined
+// under every rule above (maxTags included), except the reader's own, which is
+// exempt wherever it is. Which module a package belongs to is the go command's
+// answer.
 //
 // What this is for: catching an ACCIDENTAL use, in a tree whose authors want the
 // gate to hold. It is not a barrier against an author who means to get past it,
@@ -56,8 +61,9 @@
 // names any other symbol of the reader is an error, since it reaches the
 // reader's internals past every check.
 //
-// Check reads only the tree it is given and runs the go command there, never
-// in the working directory. It runs on the caller's own source, not on a tree an
+// Check walks the tree it is given and runs the go command there, never in the
+// working directory. It also reads what that tree imports: the standard library,
+// the module cache and the directories replace directives name. It runs on the caller's own source, not on a tree an
 // attacker hands it: it sets no time bound of its own, and the caller's test
 // timeout is the one that applies.
 package budgetcheck
