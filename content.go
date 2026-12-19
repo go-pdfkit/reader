@@ -2,6 +2,7 @@ package reader
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 )
 
@@ -124,13 +125,82 @@ type ContentScanner struct {
 	// at is where the operands waiting for an operator began, so that an
 	// operation can say which bytes of the stream it is. -1 means none are
 	// waiting and the operator's own position is the start.
-	at  int
-	err error
+	at     int
+	err    error
+	budget DecodeBudget
+	bound  *docBound // set by Document.ContentScanner; SetDecodeBudget cannot shed it
+	// opm accounts for what the operation being read has built so far (its
+	// operands and an inline image's dictionary); lastCost is what the last
+	// operation emitted cost.
+	opm      *parseMeter
+	lastCost int64
 }
+
+// maxOperationCost bounds what the operands of ONE operation may retain: a
+// TJ array of a million numbers is 60 MB of objects from 2 MB of text, and the
+// operands wait for an operator that may never come. Real operands are a few
+// hundred bytes; the largest legitimate ones (a long TJ) are a few hundred KB.
+const maxOperationCost = 32 << 20
+
+// costOperation is what one Operation holds besides its operands (the struct,
+// the operator string, its slot); opsParseFactor bounds the whole list at that
+// many times the decode ceiling.
+const (
+	costOperation  = 160
+	opsParseFactor = 16
+)
 
 // NewContentScanner reads operations from a decoded content stream.
 func NewContentScanner(data []byte) *ContentScanner {
-	return &ContentScanner{lex: lexer{buf: data}, at: -1}
+	//budgetgate:ok one meter per scanner, made once and reset per operation: operands are released at each operator, and the list a caller keeps is bounded by OperationsBudget
+	m := newParseMeter(maxOperationCost, nil)
+	return &ContentScanner{lex: newLexer(data, 0, m), opm: m, at: -1}
+}
+
+// SetDecodeBudget sets the budget under which the scanner decodes inline images
+// while it looks for where they end (see [DecodeBudget]). The trial decodes of
+// all the candidate EI keywords of one image share the budget's Limit, and each
+// is charged to its hook. [Document.PageOperations] installs the document's.
+//
+// A zero field of b means the default for that field, never "unlimited": a zero
+// Limit is [DefaultDecodeLimit], and a nil Charge is the document's hook on a
+// scanner made by [Document.ContentScanner] (none on a bare one). A scanner
+// made by a Document stays bound to its delivery ceiling and to the limit it
+// was made with whatever b says: b can narrow its Limit and replace its hook,
+// never shed them.
+func (s *ContentScanner) SetDecodeBudget(b DecodeBudget) {
+	if s.bound != nil {
+		b = s.bound.apply(b)
+	}
+	s.budget = b
+}
+
+// docBound is what a [Document.ContentScanner] keeps of its document that no
+// SetDecodeBudget can unset.
+type docBound struct {
+	limit   int64             // the most one filter may produce
+	deliver func(int64) error // the delivery ceiling's charge
+	hook    func(int64) error // the document budget's hook, or nil
+}
+
+// apply is b as a bound scanner may hold it: its Limit no larger than the
+// bound's, the delivery charge always paid, the document's hook where b has none.
+func (k *docBound) apply(b DecodeBudget) DecodeBudget {
+	out := DecodeBudget{Limit: min(k.limit, b.limit())}
+	hook := k.hook
+	if b.Charge != nil {
+		hook = b.Charge
+	}
+	out.Charge = func(n int64) error {
+		if err := k.deliver(n); err != nil {
+			return err
+		}
+		if hook != nil {
+			return hook(n)
+		}
+		return nil
+	}
+	return out
 }
 
 // Err reports the first malformed token the scan stepped over, if any.
@@ -142,7 +212,10 @@ func (s *ContentScanner) Next() (Operation, bool) {
 		t, err := s.lex.next()
 		if err != nil {
 			s.note(err)
-			// Step over the byte that would not parse and carry on.
+			// Step over the byte that would not parse and carry on. A refused
+			// account is sticky and answers next() before any work, so stepping
+			// to the end of the stream costs one comparison per byte, not a
+			// scan: no special case is needed to stop the quadratic walk.
 			if s.lex.pos < len(s.lex.buf) {
 				s.lex.pos++
 				continue
@@ -233,15 +306,22 @@ func (s *ContentScanner) emit(op string, img *InlineImage, opPos int) Operation 
 		Start: start, End: s.lex.pos,
 	}
 	s.pending, s.at = nil, -1
+	s.lastCost = maxOperationCost - s.opm.left
+	s.opm.left, s.opm.pending, s.opm.refused = maxOperationCost, 0, nil
 	return out
 }
 
-// note keeps the first error the scan met.
+// note keeps the first error the scan met, except that a refusal (a budget or a
+// size ceiling) always replaces a syntax error noted before it: a stray ")"
+// ahead of a bomb must not hide that the bomb was refused.
 func (s *ContentScanner) note(err error) {
-	if s.err == nil {
+	if s.err == nil || (isRefusal(err) && !isRefusal(s.err)) {
 		s.err = err
 	}
 }
+
+// isRefusal reports whether err is a budget refusal and not damage.
+func isRefusal(err error) bool { return errors.Is(err, ErrOverBudget) }
 
 // inlineImage reads the dictionary after BI and the data after ID.
 func (s *ContentScanner) inlineImage() (*InlineImage, error) {
@@ -273,7 +353,7 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 		s.lex.pos++
 	}
 	start := s.lex.pos
-	end, err := inlineImageEnd(s.lex.buf, start, d)
+	end, err := inlineImageEndBudget(s.lex.buf, start, d, s.budget)
 	if err != nil {
 		return nil, err
 	}
@@ -292,12 +372,62 @@ func (s *ContentScanner) inlineImage() (*InlineImage, error) {
 // Operations tokenises a whole content stream. The error it returns describes
 // what did not parse; the operations it returns are still worth having.
 func Operations(data []byte) ([]Operation, error) {
+	return OperationsBudget(data, DecodeBudget{})
+}
+
+// OperationsBudget is [Operations] with the decoding of inline images charged to
+// b.
+func OperationsBudget(data []byte, b DecodeBudget) ([]Operation, error) {
 	s := NewContentScanner(data)
+	s.budget = b
+	return collectOperations(s, b)
+}
+
+// ContentScanner reads operations from content this document decoded, with the
+// trial decodes of its inline images bound to the document: the budget in force
+// limits each image, and every decoded byte is charged to the delivery ceiling
+// and to the budget's hook. This is the constructor for every consumer of a
+// Document; [NewContentScanner] is the unbound one, for content that has no
+// document.
+func (d *Document) ContentScanner(data []byte) *ContentScanner {
+	s := NewContentScanner(data)
+	b := d.budget
+	hook := b.Charge
+	if left := d.deliveryCeiling() - d.delivered; deliveryOn && left+1 < b.limit() {
+		b.Limit = max(left+1, 1)
+	}
+	deliver := func(n int64) error {
+		if deliveryOn {
+			d.delivered += n
+			if d.delivered > d.deliveryCeiling() {
+				return d.deliveryRefusal()
+			}
+		}
+		return nil
+	}
+	s.bound = &docBound{limit: b.limit(), deliver: deliver, hook: hook}
+	s.SetDecodeBudget(DecodeBudget{})
+	return s
+}
+
+// collectOperations reads every operation s yields, under the ceiling on what
+// they retain that b gives.
+func collectOperations(s *ContentScanner, b DecodeBudget) ([]Operation, error) {
 	var out []Operation
+	// The operations are all kept, so what they retain is bounded by the
+	// budget's ceiling: their operands, plus the slot each takes in the list.
+	// Streaming through Next retains one operation at a time and is not
+	// bounded here. The hook is not called: it counts decoded bytes.
+	left := opsParseFactor * b.limit()
 	for {
 		op, ok := s.Next()
 		if !ok {
 			return out, s.Err()
+		}
+		cost := s.lastCost + costOperation
+		left -= cost
+		if left < 0 {
+			return out, fmt.Errorf("reader: parsed operations exceed their budget: %w", ErrOverBudget)
 		}
 		out = append(out, op)
 	}
@@ -348,7 +478,7 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 	}
 	switch v := o.(type) {
 	case *Stream:
-		return d.decodedContent(v, limit), nil
+		return d.decodedContent(v, limit)
 	case Array:
 		var out Decoded
 		for _, e := range v {
@@ -368,7 +498,10 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 			if !ok {
 				continue
 			}
-			part := d.decodedContent(s, left)
+			part, err := d.decodedContent(s, left)
+			if err != nil {
+				return Decoded{}, err
+			}
 			if part.Recovered && !out.Recovered {
 				out.Recovered, out.Cause, out.Filter = true, part.Cause, part.Filter
 				out.Undecoded = part.Undecoded
@@ -389,17 +522,96 @@ func (d *Document) contentOf(page Dict, limit int64) (Decoded, error) {
 // decodedContent decodes one content stream. An image filter has no business
 // being there, so the bytes it holds are not content: they are reported as
 // salvage, not handed over as if they could be tokenised.
-func (d *Document) decodedContent(s *Stream, limit int64) Decoded {
-	dec := d.DecodeStreamRecoveringLimit(s, limit)
+//
+// EVERY delivery is charged to the document, hit or miss, whatever its size:
+// the memo is a speed-up and never the bound. What a consumer does with the
+// bytes it is handed is proportional to them, so the bytes delivered are what
+// the document's work is bounded by (see [Document.deliveryCeiling]).
+func (d *Document) decodedContent(s *Stream, limit int64) (Decoded, error) {
+	if m := &d.content; contentMemoOn && m.s == s && m.limit == limit {
+		// A hit decodes nothing, so nothing was charged in flight: charge here.
+		if err := d.deliver(int64(len(m.dec.Data)), true); err != nil {
+			return Decoded{}, err
+		}
+		return m.dec, nil
+	}
+	dec, err := d.decodeCharged(s, limit)
+	if err != nil {
+		return Decoded{}, err
+	}
 	if dec.Image != "" {
 		return Decoded{
 			Undecoded: dec.Data,
 			Recovered: true,
 			Filter:    dec.Image,
 			Cause:     fmt.Errorf("reader: a content stream is filtered as an image (/%s)", dec.Image),
+		}, nil
+	}
+	if len(dec.Data) >= contentMemoMin {
+		d.content = contentMemo{s: s, limit: limit, dec: dec}
+	}
+	return dec, nil
+}
+
+// Delivery bound. The decoded content a document hands out, in all, may not
+// pass deliveryFactor times the file plus deliveryFloor. A legitimate file
+// compresses content about 10:1 and delivers each stream about once per page
+// (a shared template once per page that names it), so 32x leaves three times
+// that headroom; the floor lets a tiny file deliver a few pages' worth, and
+// stays far below what a 30 KB file can ask for by sharing one stream.
+const (
+	deliveryFactor = 32
+	deliveryFloor  = 8 << 20
+)
+
+// deliveryOn is false only in the test that shows the charge is what holds.
+var deliveryOn = true
+
+// deliveryCeiling is the most decoded content the document delivers.
+func (d *Document) deliveryCeiling() int64 {
+	return deliveryFactor*int64(len(d.buf)) + deliveryFloor
+}
+
+// deliveryRefusal is the one error a document over its delivery ceiling gives.
+func (d *Document) deliveryRefusal() error {
+	return fmt.Errorf("reader: the content delivered passes %d bytes for this file: %w", d.deliveryCeiling(), ErrOverBudget)
+}
+
+// deliver charges n delivered bytes before the consumer sees them. hook says
+// whether the budget's own hook has not yet heard of them (a memo hit; a decode
+// reported them to it in flight).
+func (d *Document) deliver(n int64, hook bool) error {
+	if !deliveryOn {
+		return nil
+	}
+	d.delivered += n
+	if d.delivered > d.deliveryCeiling() {
+		return d.deliveryRefusal()
+	}
+	if hook && d.budget.Charge != nil && n > 0 {
+		if err := d.budget.Charge(n); err != nil {
+			return fmt.Errorf("%w: %w", ErrOverBudget, err)
 		}
 	}
-	return dec
+	return nil
+}
+
+// contentMemoMin is the size from which a decoded content stream is remembered:
+// smaller ones cost less to decode again than to keep.
+const contentMemoMin = 64 << 10
+
+// contentMemoOn is false only in the test that shows the memo is what holds.
+var contentMemoOn = true
+
+// A contentMemo is the last large content stream that was decoded. Pages that
+// SHARE one stream (a /Contents several pages name) used to inflate it once per
+// page, whatever the file's size said about the cost; they now inflate it once.
+// The bytes are shared and must be treated as read-only, as every caller of
+// the page-content accessors already does.
+type contentMemo struct {
+	s     *Stream
+	limit int64
+	dec   Decoded
 }
 
 // PageOperations tokenises the i'th page's content stream, counting from one.
@@ -408,6 +620,11 @@ func (d *Document) PageOperations(i int) ([]Operation, error) {
 	if err != nil {
 		return nil, err
 	}
-	ops, _ := Operations(data)
+	// The refusal is reported with the operations read before it: a page cut
+	// short by the budget is not a page that was read.
+	ops, err := collectOperations(d.ContentScanner(data), d.budget)
+	if errors.Is(err, ErrOverBudget) {
+		return ops, err
+	}
 	return ops, nil
 }

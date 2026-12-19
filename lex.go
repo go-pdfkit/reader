@@ -78,9 +78,23 @@ type token struct {
 
 // A lexer walks the PDF object syntax over a byte slice. It never copies the
 // input except where an escape sequence forces it.
+//
+// ⛔⛔ THE LEXER OWNS THE ACCOUNT, AND THERE IS NO LEXER WITHOUT ONE. Rounds 2
+// to 10 each found a parse path that retained or scanned more than it
+// charged, because the charge lived at the call sites (the parser's nodes, the
+// object stream's loop) and the next call site forgot it. Every byte next()
+// consumes is charged HERE, each time it is consumed — a rescan pays again, and
+// so does a token that fails — so that a path which parses K times pays K
+// times, whoever its caller is. m is never nil: build a lexer with newLexer.
 type lexer struct {
 	buf []byte
 	pos int
+	m   *parseMeter
+}
+
+// newLexer starts a lexer at pos, drawing every byte it consumes from m.
+func newLexer(buf []byte, pos int, m *parseMeter) lexer {
+	return lexer{buf: buf, pos: pos, m: m}
 }
 
 // skipSpace consumes white-space and comments.
@@ -101,8 +115,24 @@ func (l *lexer) skipSpace() {
 	}
 }
 
-// next returns the token at the current position and advances past it.
+// next returns the token at the current position and advances past it. The
+// bytes it consumed, white-space and comments included, are charged to the
+// lexer's account whether or not a token came out of them.
 func (l *lexer) next() (token, error) {
+	if l.m.refused != nil {
+		l.m.asked++
+		return token{}, l.m.refused // before any work is done for a refused account
+	}
+	from := l.pos
+	t, err := l.scan()
+	if serr := l.m.spend(int64(l.pos - from)); serr != nil {
+		return token{}, serr
+	}
+	return t, err
+}
+
+// scan is next without the charge.
+func (l *lexer) scan() (token, error) {
 	l.skipSpace()
 	start := l.pos
 	if l.pos >= len(l.buf) {

@@ -27,6 +27,14 @@ func applyPredictor(data []byte, parm Dict, r Resolver) ([]byte, error) {
 // (a damaged last row is zero-filled to its full length), so a row past the
 // budget is a result past the budget.
 func applyPredictorLimit(data []byte, parm Dict, r Resolver, limit int64) ([]byte, error) {
+	return applyPredictorMeter(data, parm, r, limitMeter(limit))
+}
+
+// applyPredictorMeter undoes the predictor. Its output is a NEW buffer, a stage
+// of its own, so the meter is restarted for it: the bytes it produces are
+// charged in full, and may not pass the budget by themselves.
+func applyPredictorMeter(data []byte, parm Dict, r Resolver, m *meter) ([]byte, error) {
+	limit := m.limit
 	pred := intParm(parm, "Predictor", 1, r)
 	if pred <= 1 {
 		return data, nil
@@ -106,13 +114,39 @@ func applyPredictorLimit(data []byte, parm Dict, r Resolver, limit int64) ([]byt
 	// is at most the larger of maxUnbackedRow and len(data), and bpp is at most
 	// rowLen because /Columns is at least 1. Narrowing before that check was
 	// the defect; narrowing after it is arithmetic.
+	// The predictor's output is bounded by its input plus one zero-filled row
+	// (one row is already refused above when it passes the budget), so it is
+	// charged right after it is made rather than as it grows: the buffer that
+	// can exist for that moment is at most the input rounded up to whole rows.
+	// The output size is known BEFORE anything is allocated, so it is charged
+	// first: PNG makes whole rows (the last one zero-filled), TIFF copies its
+	// input. The two scratch rows PNG keeps are charged too, as scratch.
+	m.reset()
+	var size, scratch int64
 	switch {
 	case pred == 2:
-		return tiffPredictor(data, int(rowLen), int(bpp), bpc)
+		size = int64(len(data))
 	case pred >= 10:
-		return pngPredictor(data, int(rowLen), int(bpp))
+		size = (int64(len(data)) + rowLen) / (rowLen + 1) * rowLen
+		if len(data) > 0 {
+			scratch = 2 * rowLen
+		}
+	default:
+		return nil, fmt.Errorf("reader: predictor: /Predictor %d is not defined", pred)
 	}
-	return nil, fmt.Errorf("reader: predictor: /Predictor %d is not defined", pred)
+	if gerr := m.scratch(scratch); gerr != nil {
+		return nil, gerr
+	}
+	if gerr := m.grow(size); gerr != nil {
+		return nil, gerr
+	}
+	var out []byte
+	if pred == 2 {
+		out, err = tiffPredictor(data, int(rowLen), int(bpp), bpc)
+	} else {
+		out, err = pngPredictor(data, int(rowLen), int(bpp))
+	}
+	return out, err
 }
 
 // rowBytes is the bytes one row occupies, computed so that no multiplication

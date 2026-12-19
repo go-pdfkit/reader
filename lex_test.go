@@ -9,7 +9,7 @@ import (
 // error.
 func lexAll(t *testing.T, src string) ([]token, error) {
 	t.Helper()
-	l := &lexer{buf: []byte(src)}
+	l := newLexer([]byte(src), 0, newParseMeter(1<<30, nil))
 	var toks []token
 	for {
 		tk, err := l.next()
