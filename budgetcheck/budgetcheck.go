@@ -39,7 +39,18 @@
 // a package under testdata, behind a symbolic link, in a nested module or in a
 // directory a replace directive points at. A wrapper that calls a forbidden
 // function there is found where it calls it. A module from the module cache is
-// a published dependency with its own gate, and its uses are not reported.
+// a published dependency with its own gate, and its uses are not reported; the
+// same module copied under vendor is a local package, and is examined. Which
+// module a package belongs to is the go command's answer.
+//
+// What this is for: catching an ACCIDENTAL use, in a tree whose authors want the
+// gate to hold. It is not a barrier against an author who means to get past it,
+// and these are not seen: a wrapper published as a module of its own and read
+// from the module cache; a copy of the reader under another module path, or a
+// changed one a replace directive puts in its place; a file built by hand with
+// -tags ignore; assembly; a function reached through reflection or unsafe; a
+// tree built in GOPATH mode. The bound itself is kept by the reader's Document
+// methods, not by this package.
 //
 // A //go:linkname whose target is a forbidden function is a use; one that
 // names any other symbol of the reader is an error, since it reaches the
@@ -188,6 +199,16 @@ func fileTags(f string) (tags []string, ignore bool, err error) {
 	return tags, ignore, nil
 }
 
+// importsC reports whether a parsed file imports "C".
+func importsC(af *ast.File) bool {
+	for _, i := range af.Imports {
+		if i.Path.Value == `"C"` || i.Path.Value == "`C`" {
+			return true
+		}
+	}
+	return false
+}
+
 // Check parses and type-checks every package under root (subpackages included,
 // test files, testdata, vendor and .git excluded) and returns one line per use
 // of a forbidden function, "file:line: reader.Name", sorted, with the number of
@@ -250,7 +271,7 @@ func Check(root string) (uses []string, files int, err error) {
 	// whatever the checked combination says), all sharing the packages whose
 	// files, sizes and imports are the same.
 	cache := newTypedCache(fset, mc)
-	cache.readerRoot = readerRoot(modDir)
+	cache.modDir = modDir
 	bad := cache.bad
 	importers := map[string]*depImporter{}
 	tools := map[[2]string][]string{}
@@ -312,7 +333,20 @@ func Check(root string) (uses []string, files int, err error) {
 					for _, f := range names {
 						// MatchFile fails only on a file it cannot read or whose
 						// constraint it cannot parse; fileTags refused both above.
-						if ok, _ := ctxt.MatchFile(dir, filepath.Base(f)); ok {
+						if ok, _ := ctxt.MatchFile(dir, filepath.Base(f)); !ok {
+							continue
+						}
+						af := asts[f]
+						if af == nil {
+							var perr error
+							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution|parser.ParseComments); perr != nil {
+								return perr
+							}
+							asts[f] = af
+						}
+						// With cgo off the go command leaves out every file that
+						// imports "C", constrained or not; MatchFile does not.
+						if cgo || !importsC(af) {
 							chosen = append(chosen, f)
 						}
 					}
@@ -325,13 +359,6 @@ func Check(root string) (uses []string, files int, err error) {
 					for _, f := range chosen {
 						counted[f] = true
 						af := asts[f]
-						if af == nil {
-							var perr error
-							if af, perr = parser.ParseFile(fset, f, nil, parser.SkipObjectResolution|parser.ParseComments); perr != nil {
-								return perr
-							}
-							asts[f] = af
-						}
 						groups[af.Name.Name] = append(groups[af.Name.Name], af)
 					}
 					ikey := ctxt.GOOS + "/" + ctxt.GOARCH + "/" + strings.Join(ctxt.BuildTags, ",")

@@ -100,9 +100,10 @@ type typedCache struct {
 	// reader's is local, and its uses are looked for like the checked ones'.
 	modCache string
 	bad      map[string]bool
-	// readerRoot is the directory of the reader's module as the checked tree
-	// resolves it, "" when it resolves none.
-	readerRoot string
+	// modDir is the checked tree, where the go command is asked for the module
+	// of a package; modules holds its answers by import path.
+	modDir  string
+	modules map[string]string
 	// localDirs are the directories of the local dependencies met so far: Check
 	// checks each one like a walked directory.
 	localDirs map[string]bool
@@ -114,51 +115,40 @@ func newTypedCache(fset *token.FileSet, modCache string) *typedCache {
 		bad[n] = true
 	}
 	return &typedCache{fset: fset, asts: map[string]*ast.File{}, pkgs: map[string]*types.Package{}, dirs: map[[2]string][2]string{},
-		modCache: modCache, bad: bad, localDirs: map[string]bool{}}
+		modCache: modCache, bad: bad, modules: map[string]string{}, localDirs: map[string]bool{}}
+}
+
+// goListModule prints the path of the module the go command, run in dir, puts
+// the package importPath in, and nothing for a package of no module. With -e a
+// package whose files the host does not select still has its module. A variable
+// so that a test can make it unreadable.
+var goListModule = func(dir, importPath string) ([]byte, error) {
+	cmd := exec.Command("go", "list", "-e", "-find", "-f", "{{with .Module}}{{.Path}}{{end}}", "--", importPath)
+	cmd.Dir = dir
+	return cmd.Output()
 }
 
 // local reports whether the uses of a dependency are looked for: it is not the
-// standard library, not in the module cache and not in the reader's MODULE. The
-// module is the one whose go.mod is nearest above the package, not a prefix of
-// its import path: a module of its own declared as github.com/go-pdfkit/reader/x
-// is not the reader.
-func (c *typedCache) local(bp *build.Package) bool {
-	return !bp.Goroot && !under(bp.Dir, c.modCache) && moduleRoot(bp.Dir) != c.readerRoot
-}
-
-// moduleRoot returns the directory of the nearest go.mod at or above dir, the
-// module the go command puts a package of dir in; "" when there is none, and
-// for an empty dir, which names no directory. The climb ends when Dir no longer
-// moves (the root, or "."): the bound is the loop's own condition, so that no
-// statement can be taken out of it to make it climb forever.
-func moduleRoot(dir string) string {
-	for prev := ""; dir != prev; prev, dir = dir, filepath.Dir(dir) {
-		if fi, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !fi.IsDir() {
-			return dir
+// standard library, not in the module cache and not in the reader's MODULE.
+// Which module a package is in is asked of the go command, never deduced from
+// its directory (under vendor the reader has no go.mod of its own) nor from a
+// prefix of its import path (github.com/go-pdfkit/reader/x can be a module of
+// its own). A package of no module is not the reader's, so it is looked at; an
+// answer that cannot be read is an error.
+func (c *typedCache) local(bp *build.Package) (bool, error) {
+	if bp.Goroot || under(bp.Dir, c.modCache) {
+		return false, nil
+	}
+	mod, ok := c.modules[bp.ImportPath]
+	if !ok {
+		out, err := goListModule(c.modDir, bp.ImportPath)
+		if err != nil {
+			return false, fmt.Errorf("budgetcheck: the module of %s (go list) cannot be read: %w", bp.ImportPath, err)
 		}
+		mod = strings.TrimSpace(string(out))
+		c.modules[bp.ImportPath] = mod
 	}
-	return ""
-}
-
-// readerRoot returns the module directory of the reader as the tree in modDir
-// resolves it, "" when the tree resolves no reader: then nothing is exempt,
-// and the reader itself would be examined like any local package. go/build
-// returns a partly filled package with its error, Dir included: a failed
-// resolution is never read for a directory.
-func readerRoot(modDir string) string {
-	ctxt := build.Default
-	ctxt.Dir = modDir
-	bp, err := importReader(&ctxt, modDir)
-	if err != nil {
-		return ""
-	}
-	return moduleRoot(bp.Dir)
-}
-
-// importReader resolves ReaderPath from modDir, a variable so that a test can
-// make the resolution fail with a directory filled in.
-var importReader = func(ctxt *build.Context, modDir string) (*build.Package, error) {
-	return ctxt.Import(ReaderPath, modDir, build.FindOnly)
+	return mod != ReaderPath, nil
 }
 
 // goFiles lists the non-test Go files of a local dependency's directory, as
@@ -305,7 +295,11 @@ func (d *depImporter) check(bp *build.Package) (*types.Package, string, error) {
 		}
 		fmt.Fprintf(h, "%s=%s\x00", imp, k)
 	}
-	if d.cache.local(bp) {
+	local, err := d.cache.local(bp)
+	if err != nil {
+		return nil, "", err
+	}
+	if local {
 		// Its uses are looked for by Check, under the package's own
 		// combinations; here it is only typed for the packages that import it.
 		d.cache.localDirs[bp.Dir] = true

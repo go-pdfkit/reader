@@ -2,7 +2,6 @@ package budgetcheck
 
 import (
 	"errors"
-	"go/build"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,57 +125,5 @@ func TestR24GoFilesListsTheNonTestGoFiles(t *testing.T) {
 	got, err := goFiles(dir)
 	if err != nil || len(got) != 1 || got[0] != filepath.Join(dir, "a.go") {
 		t.Fatalf("got=%v err=%v", got, err)
-	}
-}
-
-func TestR24ModuleRootIsTheNearestGoModFile(t *testing.T) {
-	dir := t.TempDir()
-	plant(t, dir, "m/go.mod", "module m\n")
-	plant(t, dir, "m/a/b/x.go", "package b\n")
-	if got := moduleRoot(filepath.Join(dir, "m", "a", "b")); got != filepath.Join(dir, "m") {
-		t.Errorf("moduleRoot=%q", got)
-	}
-	// A directory named go.mod is not a module, and a tree with none has no root.
-	plant(t, dir, "n/go.mod/x", "")
-	if got := moduleRoot(filepath.Join(dir, "n")); got != "" {
-		t.Errorf("moduleRoot=%q, want none", got)
-	}
-}
-
-// A tree that resolves no reader exempts nothing.
-func TestR24ATreeWithoutTheReaderHasNoReaderRoot(t *testing.T) {
-	dir := t.TempDir()
-	plant(t, dir, "go.mod", "module example.com/alone\n\ngo 1.27.4\n")
-	if got := readerRoot(dir); got != "" {
-		t.Fatalf("readerRoot=%q", got)
-	}
-	reader, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := readerRoot(fixture(t)); got != reader {
-		t.Fatalf("readerRoot=%q, want %q", got, reader)
-	}
-}
-
-// go/build returns a partly filled package with its error: a resolution that
-// failed is never read for a directory, even one that holds a module.
-func TestR24AFailedResolutionWithADirectoryHasNoReaderRoot(t *testing.T) {
-	dir := t.TempDir()
-	plant(t, dir, "go.mod", "module github.com/go-pdfkit/reader\n")
-	saved := importReader
-	importReader = func(*build.Context, string) (*build.Package, error) {
-		return &build.Package{Dir: dir}, errors.New("partly resolved")
-	}
-	t.Cleanup(func() { importReader = saved })
-	if got := readerRoot(dir); got != "" {
-		t.Fatalf("readerRoot=%q, want none", got)
-	}
-}
-
-// An empty directory names no directory: it is not the process's own.
-func TestR24AnEmptyDirectoryHasNoModuleRoot(t *testing.T) {
-	if got := moduleRoot(""); got != "" {
-		t.Fatalf("moduleRoot(\"\")=%q, want none", got)
 	}
 }
