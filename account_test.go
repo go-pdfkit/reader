@@ -46,22 +46,28 @@ func TestStreamReadsAreChargedAtEveryStep(t *testing.T) {
 	}
 }
 
-func TestNoteReadMergesOverlappingSpans(t *testing.T) {
-	d := &Document{}
-	d.noteRead(10, 20)
-	d.noteRead(30, 40)
-	d.noteRead(15, 25) // starts inside the first: keeps its start
-	d.noteRead(12, 15) // ends inside the merged one: keeps its end
-	want := []span{{10, 25}, {30, 40}}
-	if len(d.spans) != len(want) || d.spans[0] != want[0] || d.spans[1] != want[1] {
-		t.Fatalf("spans = %v, want %v", d.spans, want)
+// An offset is inside what was read when it is strictly inside one of the
+// reads, whatever order they came in and however they overlap.
+func TestInsideReadIsStrictlyInsideSomeRead(t *testing.T) {
+	d := &Document{buf: make([]byte, 400)}
+	if d.insideRead(6) {
+		t.Fatal("inside a read before anything was read")
 	}
-	d.noteRead(5, 35)
-	if len(d.spans) != 1 || d.spans[0] != (span{5, 40}) {
-		t.Fatalf("spans after a covering read = %v", d.spans)
+	reads := [][2]int{
+		{300, 400}, {10, 20}, {30, 40}, {15, 25}, {12, 15}, {25, 30}, // out of order, overlapping, touching
+		{63, 64}, {64, 66}, {100, 100}, {127, 260}, // around the words the bits are kept in
 	}
-	if !d.insideRead(6) || d.insideRead(5) || d.insideRead(40) {
-		t.Errorf("insideRead disagrees with %v", d.spans)
+	for _, r := range reads {
+		d.noteRead(r[0], r[1])
+	}
+	for off := 0; off <= len(d.buf); off++ {
+		want := false
+		for _, r := range reads {
+			want = want || (r[0] < off && off < r[1])
+		}
+		if got := d.insideRead(off); got != want {
+			t.Errorf("insideRead(%d) = %v, want %v", off, got, want)
+		}
 	}
 }
 
