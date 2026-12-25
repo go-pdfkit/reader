@@ -1,28 +1,62 @@
 package reader
 
 // inside records which offsets of a file lie strictly inside the text of a
-// plain object that has been read: one bit for each byte of the file.
+// plain object that has been read, one bit for each byte of the file.
 //
-// It was a sorted list of spans, rebuilt on every record. A file whose objects
-// are written from the highest number to the lowest is read backwards, each
-// record then copying everything read before it: 191 GiB allocated for a file
-// of 3.3 MiB. A bit costs nothing that the read itself does not already cost,
-// in whatever order the reads come.
-type inside []uint64
+// Recording a read costs the bytes of it that no earlier read covered, plus a
+// little, whatever order the reads come in and however they lie on one another:
+// a word that has filled up is jumped over, never written again. That matters
+// in both directions. Reads that go backwards through the file once copied a
+// list of everything read before them; reads nested in one another, each
+// reaching the same far end by a /Length that costs nothing to follow, would
+// write the whole of the inner ones again for each outer one.
+type inside []insideWord
 
-// add records the bytes strictly inside [start, end).
-func (s inside) add(start, end int) {
+type insideWord struct {
+	bits uint64
+	// next is 0 while the word has a clear bit. Once it is full, it names a
+	// later word: every word from this one up to that one is full.
+	next int
+}
+
+// open returns the first word at or after w that is not full, len(s) when there
+// is none, and how many jumps it took to get there.
+func (s inside) open(w int) (int, int) {
+	jumps := 0
+	for w < len(s) && s[w].next != 0 {
+		// Point past the next word while going by, so chains stay short.
+		if n := s[w].next; n < len(s) && s[n].next != 0 {
+			s[w].next = s[n].next
+		}
+		w = s[w].next
+		jumps++
+	}
+	return w, jumps
+}
+
+// add records the bytes strictly inside [start, end), end being no further
+// than the file, and returns the number of words it visited.
+func (s inside) add(start, end int) (visited int) {
 	for off := start + 1; off < end; {
+		w, jumps := s.open(off / 64)
+		visited += jumps + 1
+		if off = max(off, w*64); off >= end {
+			break
+		}
 		bit := off % 64
 		n := min(64-bit, end-off)
-		s[off/64] |= ^uint64(0) >> (64 - n) << bit
+		s[w].bits |= ^uint64(0) >> (64 - n) << bit
+		if s[w].bits == ^uint64(0) {
+			s[w].next = w + 1
+		}
 		off += n
 	}
+	return visited
 }
 
 // has reports whether off was recorded.
 func (s inside) has(off int) bool {
-	return off/64 < len(s) && s[off/64]&(1<<(off%64)) != 0
+	return off/64 < len(s) && s[off/64].bits&(1<<(off%64)) != 0
 }
 
 // noteRead records that [start, end) of the file was read as one plain object.
@@ -30,7 +64,7 @@ func (d *Document) noteRead(start, end int) {
 	if d.spans == nil {
 		d.spans = make(inside, len(d.buf)/64+1)
 	}
-	d.spans.add(start, end)
+	d.spanWork += d.spans.add(start, end)
 }
 
 // insideRead reports whether off lies strictly inside the text of a plain

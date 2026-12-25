@@ -37,6 +37,7 @@ type Document struct {
 	budget        DecodeBudget
 	acct          *parseMeter         // THE account: everything this document scans or builds from the file, together
 	spans         inside              // the offsets inside a plain object already read, for a rebuilt file
+	spanWork      int                 // words of spans visited to record them, which a test holds linear
 	xrefErr       error               // the account's refusal while entries were being recorded
 	content       contentMemo         // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref       // partition: the references each object names directly
