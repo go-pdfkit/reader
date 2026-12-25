@@ -1522,6 +1522,9 @@ doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudg
   decode; the trials of one image share ONE ceiling and each is charged to the
   hook, so a stream of many `EI`s cannot decode a bomb once per candidate. For a
   bare scanner, `ContentScanner.SetDecodeBudget` or `OperationsBudget`.
+- The white-space between a stream's `/Length` bytes and `endstream` is read
+  work and is charged to the document's parse account, like the search made when
+  `/Length` is wrong: many streams can name the same run of it.
 - A zero `DecodeBudget` field means the default for that field, never
   "unlimited": there is no unlimited budget. A scanner from
   `Document.ContentScanner` stays bound to the document's delivery ceiling and

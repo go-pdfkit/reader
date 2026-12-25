@@ -262,7 +262,17 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 	// near MaxInt64 the sum wraps (and on 32-bit the conversion truncates).
 	if n64, ok := p.streamLength(d); ok && n64 <= int64(len(b)-start) {
 		n := int(n64)
-		if end := endstreamAt(b, start+n); end >= 0 {
+		// The white-space before the keyword is a scan too, and many streams can
+		// name the same run of it: it is charged like the search below.
+		from := start + n
+		kw := from
+		for kw < len(b) && isSpace(b[kw]) {
+			kw++
+		}
+		if err := p.spend(int64(kw - from)); err != nil {
+			return nil, err
+		}
+		if end := endstreamAt(b, kw); end >= 0 {
 			p.lex.pos = end
 			return &Stream{Dict: d, Raw: b[start : start+n]}, nil
 		}
