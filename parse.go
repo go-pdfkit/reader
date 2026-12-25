@@ -248,6 +248,11 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
 		i++
 	}
+	// Those spaces and tabs are a scan the lexer did not make, and many objects
+	// can name the same run of them: it is charged like the ones below.
+	if err := p.spend(int64(i - p.lex.pos)); err != nil {
+		return nil, err
+	}
 	if i < len(b) && b[i] == '\r' {
 		i++
 	}
