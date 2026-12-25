@@ -36,7 +36,8 @@ type Document struct {
 	repaired      bool
 	budget        DecodeBudget
 	acct          *parseMeter         // THE account: everything this document scans or builds from the file, together
-	spans         []span              // the plain objects already read, by start offset, for a rebuilt file
+	spans         inside              // the offsets inside a plain object already read, for a rebuilt file
+	spanWork      int                 // words of spans visited to record them, which a test holds linear
 	xrefErr       error               // the account's refusal while entries were being recorded
 	content       contentMemo         // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref       // partition: the references each object names directly
@@ -51,9 +52,6 @@ type pictureKey struct {
 	first *byte
 	n     int
 }
-
-// A span is the part of the file one plain object was read from.
-type span struct{ start, end int }
 
 // costXrefEntry is what one cross-reference entry holds: a map slot and its
 // key, with growth slack, from as little as nine bytes of file.
@@ -101,38 +99,6 @@ func (d *Document) parseIndirect(b []byte, resolve Resolver) (Ref, Object, int, 
 		return Ref{}, nil, 0, ferr
 	}
 	return ref, obj, n, err
-}
-
-// noteRead records that [start, end) of the file was read as one plain
-// object. spans stays sorted and disjoint (overlaps are merged), so both this
-// and insideRead are a binary search.
-func (d *Document) noteRead(start, end int) {
-	i := sort.Search(len(d.spans), func(i int) bool { return d.spans[i].end > start })
-	j := i
-	for j < len(d.spans) && d.spans[j].start < end {
-		if d.spans[j].start < start {
-			start = d.spans[j].start
-		}
-		if d.spans[j].end > end {
-			end = d.spans[j].end
-		}
-		j++
-	}
-	d.spans = append(d.spans[:i], append([]span{{start, end}}, d.spans[j:]...)...)
-}
-
-// insideRead reports whether off lies strictly inside the text of a plain
-// object this document has already read. ⛔ The rebuild registers every
-// "N G obj" in the file, including those a string or a stream carries as data,
-// and each of them parses to the end of the text that holds it: K of them
-// nested in one another is K reads of up to the whole file, each retained.
-// Objects of a file do not overlap, so a header inside one is not a second
-// object. This is the cheap half: it catches the nesting that is read outside
-// in. The account every read draws on is the half that holds whatever order the
-// reads come in.
-func (d *Document) insideRead(off int) bool {
-	i := sort.Search(len(d.spans), func(i int) bool { return d.spans[i].end > off })
-	return i < len(d.spans) && d.spans[i].start < off
 }
 
 // recordXref notes one cross-reference entry on the account; a refusal is

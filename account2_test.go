@@ -73,7 +73,7 @@ func TestARebuiltFileSkipsAHeaderInsideAnObjectAlreadyRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.repaired = true
-	d.spans = nil
+	d.spans = nil // forget what the rebuild read
 	d.noteRead(0, len(d.buf))
 	// A header that parses as a whole object, inside the span of the first.
 	two := bytes.Index(d.buf, []byte("2 0 obj"))
