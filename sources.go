@@ -369,23 +369,23 @@ func (d *Document) readEveryObject() error {
 	return nil
 }
 
-// typeByReference looks at a stream whose /Type is not written as a name. is
-// says that it is an object stream; src has an error when it may be one and
-// that cannot be told.
+// typeByReference looks at a stream whose /Type may not be written as a name.
+// is says that a reference names it an object stream; src has an error when it
+// may be one and that cannot be told.
 func (d *Document) typeByReference(num int, s *Stream) (src ObjectSource, is bool) {
 	typ := s.Dict.Get("Type")
-	if _, ok := typ.(Name); ok {
-		return src, false
+	if r, ok := typ.(Ref); ok {
+		// One that cannot be followed leaves what is not a name; a refusal is
+		// remembered by the account, and ends the call.
+		to, _ := d.Resolve(r)
+		if name, ok := to.(Name); ok {
+			return src, name == "ObjStm"
+		}
 	}
+	_, named := typ.(Name)
 	_, counted := ToInt(s.Dict.Get("N"))
 	_, indexed := ToInt(s.Dict.Get("First"))
-	// A reference that cannot be followed leaves what is not a name; a refusal
-	// is remembered by the account, and ends the call.
-	typ, _ = d.Resolve(typ)
-	if name, ok := typ.(Name); ok {
-		return src, name == "ObjStm"
-	}
-	if s.Dict.Get("Type") != Object(Null{}) || (counted && indexed) {
+	if !named && (s.Dict.Get("Type") != Object(Null{}) || (counted && indexed)) {
 		src = ObjectSource{Ref: Ref{Num: num}, Err: fmt.Errorf("%w: its /Type does not say whether it is one", ErrObjectStream)}
 	}
 	return src, false

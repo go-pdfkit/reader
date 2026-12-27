@@ -678,6 +678,8 @@ func TestObjectSourcesTellsWhatIsDefinedNowhere(t *testing.T) {
 		{"no type", stm(3, "/N 1 /First 4", pair), "8 U"},
 		{"its offset by reference", stm(3, "/Type /ObjStm /N 1 /First 4 0 R", pair) + "\n4 0 obj 4 endobj", "8 U"},
 		{"no offset", stm(3, "/Type /ObjStm /N 1", pair), "8 U"},
+		// Its bytes are a picture, not the index they look like.
+		{"an object stream kept as an image", stm(3, objStm+" /Filter /DCTDecode", "7 0 (SECRET)"), "8 U"},
 		{"an offset outside it", stm(3, "/Type /ObjStm /N 1 /First 400", pair), "8 U"},
 		{"an index that is not numbers", stm(3, objStm, "x y (SECRET)"), "8 U"},
 		{"half a pair", stm(3, "/Type /ObjStm /N 1 /First 2", pair), "8 U"},
