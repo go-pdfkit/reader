@@ -12,7 +12,17 @@ type xrefEntry struct {
 	gen     int   // kind 'n'
 	strmNum int   // kind 'o': the object stream's own number
 	strmIdx int   // kind 'o': the index within it
+	sec     int   // the section that gave it, counted from the newest
 }
+
+// A shadowedEntry is one a section gave after another for the same number.
+type shadowedEntry struct {
+	num int
+	e   xrefEntry
+}
+
+// An xrefPlace is a number a cross-reference entry put in an object stream.
+type xrefPlace struct{ num, strm int }
 
 // maxXrefSections bounds a /Prev chain, which a file is free to make a cycle.
 const maxXrefSections = 1024
@@ -52,7 +62,9 @@ func (d *Document) loadXref() error {
 		return err
 	}
 	seen := map[int64]bool{}
-	for n := 0; off > 0 && n < maxXrefSections; n++ {
+	n := 0
+	for ; off > 0 && n < maxXrefSections; n++ {
+		d.sec = n
 		if seen[off] {
 			return fmt.Errorf("reader: cross-reference sections form a cycle at offset %d", off)
 		}
@@ -68,18 +80,34 @@ func (d *Document) loadXref() error {
 			seen[x] = true
 			if hy, err := d.readXrefSection(x); err == nil {
 				d.mergeTrailer(hy)
+			} else {
+				d.xrefShort = true
 			}
 		}
+		d.noteUnusableOffset(tr, "XRefStm")
+		d.noteUnusableOffset(tr, "Prev")
 		p, ok := ToInt(tr.Get("Prev"))
 		if !ok || p <= 0 {
 			break
 		}
 		off = p
 	}
+	if n == maxXrefSections {
+		d.xrefShort = true
+	}
 	if len(d.xref) == 0 {
 		return fmt.Errorf("reader: the cross-reference table is empty")
 	}
 	return nil
+}
+
+// noteUnusableOffset notes a section offset a trailer gives that is not a
+// number, so names a section nobody can follow.
+func (d *Document) noteUnusableOffset(tr Dict, key Name) {
+	v, has := tr[key]
+	if _, ok := ToInt(v); has && !ok {
+		d.xrefShort = true
+	}
 }
 
 // mergeTrailer keeps the first value seen for each key, sections being read
@@ -98,10 +126,29 @@ func (d *Document) mergeTrailer(tr Dict) {
 // setEntry records an entry unless a newer section already defined the object.
 func (d *Document) setEntry(num int, e xrefEntry) {
 	if num < 0 {
+		d.xrefShort = true
 		return
 	}
-	if _, ok := d.xref[num]; !ok && d.recordXref() {
-		d.xref[num] = e
+	e.sec = d.sec
+	old, ok := d.xref[num]
+	if !ok {
+		if d.recordXref() {
+			d.xref[num] = e
+		}
+		return
+	}
+	// What loses is noted for [Document.ObjectSources], and charged like any
+	// other entry.
+	if old.sec != e.sec {
+		// An older section's entry: an ordinary update replaced it.
+		if e.kind == 'o' && d.recordXref() {
+			if d.listed == nil {
+				d.listed = map[xrefPlace]bool{}
+			}
+			d.listed[xrefPlace{num, e.strmNum}] = true
+		}
+	} else if old != e && e.kind != 'f' && d.recordXref() {
+		d.shadowed = append(d.shadowed, shadowedEntry{num, e})
 	}
 }
 
@@ -197,6 +244,8 @@ func (d *Document) readXrefTableEntry(p *parser, num int) error {
 	if gen, ok := fitInt(t2.i); t3.text[0] == 'n' && ok {
 		d.setEntry(num, xrefEntry{kind: 'n', offset: t1.i, gen: gen})
 		return nil
+	} else if t3.text[0] == 'n' {
+		d.xrefShort = true
 	}
 	d.setEntry(num, xrefEntry{kind: 'f'})
 	return nil
@@ -231,6 +280,7 @@ func (d *Document) readXrefStream(s *Stream) (Dict, error) {
 			if pos+row > len(data) {
 				// A section that claims more rows than it carries still
 				// contributes the rows it does carry.
+				d.xrefShort = true
 				return s.Dict, nil
 			}
 			f1 := xrefField(data[pos:], widths[0], 1)
@@ -254,6 +304,9 @@ func (d *Document) storeXrefStreamEntry(num int, f1, f2, f3 int64) {
 		d.setEntry(num, xrefEntry{kind: 'n', offset: f2, gen: gen})
 	case f1 == 2 && genOK && strmOK:
 		d.setEntry(num, xrefEntry{kind: 'o', strmNum: strm, strmIdx: gen})
+	case f1 == 1 || f1 == 2:
+		d.xrefShort = true
+		d.setEntry(num, xrefEntry{kind: 'f'})
 	default:
 		d.setEntry(num, xrefEntry{kind: 'f'})
 	}

@@ -1548,23 +1548,38 @@ for the source bytes, since v0.25.0:
 ```go
 srcs, err := doc.ObjectSources() // []reader.ObjectSource, ascending object number
 for _, s := range srcs {
+    if s.Err != nil {
+        // Something was not read or not used: s.Ref, s.Bytes (may be nil), s.Err.
+        continue
+    }
     fmt.Printf("%d %d: %q\n", s.Ref.Num, s.Ref.Gen, s.Bytes) // read only
 }
 ```
 
-- One entry per object the live cross-reference information resolves, after any
-  incremental update or rebuild, located with the offsets and the object-stream
-  index the document itself parses with.
+- Where `err` is nil and every `Err` is nil, nothing listed here was left out. An
+  `Err` wraps `ErrUnreadable`, `ErrNotUsed`, `ErrObjectStream` or
+  `ErrCrossReference`.
+- Reported: an entry in use whose object cannot be read, in whole or after its
+  value; other definitions of a number listed more than once in an object stream;
+  an object a stream holds that no cross-reference section puts there; a second,
+  different entry within one section (a hybrid table and its `/XRefStm` count as
+  one); after a rebuild, every other object header outside the objects read, and
+  every entry of the discarded table not found again; object streams and
+  cross-reference information that cannot be read in full.
+- Not covered and not reported: definitions replaced by an incremental update,
+  freed objects, objects no entry names in a file that was not rebuilt, text
+  between objects, stream data, and bytes of an object stream its index does not
+  lead to.
 - An object written in the file runs from its `N G obj` header to just after
   `endobj`, or after the `stream` keyword: stream data is never included. An
   object held in an object stream (`InObjectStream`) runs to the next object
-  read from that stream, or to its end.
+  read from that stream, or to its end. The bytes of a report are not parsed.
 - In an encrypted file, strings in an object written in the file are still
   encrypted; those from an object stream are plain.
 - The work is held to a second account of the size of the document's own, so the
   budget's `Charge` hook hears about as much again. A refusal, or an object
-  stream that cannot be decoded, is an error and nothing is returned. A caller
-  that never asks pays nothing.
+  stream of which nothing can be decoded, is an error and nothing is returned. A
+  caller that never asks pays nothing.
 
 ## Install
 

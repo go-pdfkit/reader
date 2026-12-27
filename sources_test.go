@@ -5,32 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 )
 
-// sourcesOf maps object number to the bytes [Document.ObjectSources] gives.
+// sourcesOf maps object number to the bytes [Document.ObjectSources] gives for
+// the definition the document reads, leaving the reports to [split]'s callers.
 func sourcesOf(t testing.TB, d *Document) map[int]string {
 	t.Helper()
-	srcs, err := d.ObjectSources()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.IsSortedFunc(srcs, func(a, b ObjectSource) int { return a.Ref.Num - b.Ref.Num }) {
-		t.Errorf("not in ascending object number: %v", srcs)
-	}
-	out := map[int]string{}
-	for _, s := range srcs {
-		if _, ok := out[s.Ref.Num]; ok {
-			t.Errorf("object %d is given twice", s.Ref.Num)
-		}
-		if cap(s.Bytes) != len(s.Bytes) {
-			t.Errorf("object %d: appending to the bytes would write into the file", s.Ref.Num)
-		}
-		out[s.Ref.Num] = string(s.Bytes)
-	}
-	return out
+	clean, _ := split(t, d)
+	return clean
 }
 
 func opened(t testing.TB, b []byte) *Document {
@@ -86,14 +70,21 @@ func TestObjectSourcesEndOfADamagedObject(t *testing.T) {
 		{"no endobj, another object follows", "3 0 obj 12 4 0 obj null endobj", "3 0 obj 12 4 0 "},
 		{"no endobj before the end of the file", "3 0 obj 12", "3 0 obj 12"},
 		{"words before endobj", "3 0 obj 12 junk (x) endobj 5", "3 0 obj 12 junk (x) endobj"},
-		{"unreadable after the value", "3 0 obj 12 ) endobj", "3 0 obj 12 )"},
 	}
+	head := "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n"
 	for _, c := range cases {
-		head := "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n"
 		d := opened(t, []byte(head+c.text))
 		if got := sourcesOf(t, d)[3]; got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+	// Nothing ends an object the text stops being readable after: it is
+	// reported, with everything from its header on.
+	d := opened(t, []byte(head+"3 0 obj 12 ) endobj"))
+	clean, reports := split(t, d)
+	wantMarks(t, reports, "3 U")
+	if _, ok := clean[3]; ok || len(reports) != 1 || string(reports[0].Bytes) != "3 0 obj 12 ) endobj" {
+		t.Errorf("object 3 read as %q, reported %v", clean[3], reports)
 	}
 }
 
@@ -474,6 +465,8 @@ func FuzzObjectSources(f *testing.F) {
 	f.Add(withoutStartxref(xrefStreamFile()))
 	nested, _ := nestedHeaders(3)
 	f.Add(nested.bytesOf())
+	f.Add(hybridFile(f, 3, "(SECRET)"))
+	f.Add(tableFile("8 0 obj\n[5-3 (SECRET)]\nendobj"))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		d, err := OpenWithOptions(b, WithDecodeBudget(DecodeBudget{Limit: 1 << 20}))
 		if err != nil {
@@ -483,12 +476,19 @@ func FuzzObjectSources(f *testing.F) {
 		if err != nil {
 			return
 		}
-		last := -1
-		for _, s := range srcs {
-			if s.Ref.Num <= last && last >= 0 {
-				t.Fatalf("object %d after object %d", s.Ref.Num, last)
+		for i, s := range srcs {
+			if i > 0 && s.Ref.Num < srcs[i-1].Ref.Num {
+				t.Fatalf("object %d after object %d", s.Ref.Num, srcs[i-1].Ref.Num)
 			}
-			last = s.Ref.Num
+			if s.Err != nil {
+				if !errors.Is(s.Err, ErrUnreadable) && !errors.Is(s.Err, ErrNotUsed) && !errors.Is(s.Err, ErrObjectStream) && !errors.Is(s.Err, ErrCrossReference) {
+					t.Fatalf("object %d: no reason: %v", s.Ref.Num, s.Err)
+				}
+				continue
+			}
+			if i > 0 && s.Ref.Num == srcs[i-1].Ref.Num {
+				t.Fatalf("object %d: the definition read is not first, or is read twice", s.Ref.Num)
+			}
 			e := d.xref[s.Ref.Num]
 			if s.InObjectStream != (e.kind == 'o') {
 				t.Fatalf("object %d: in a stream %v, entry %c", s.Ref.Num, s.InObjectStream, e.kind)

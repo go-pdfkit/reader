@@ -39,6 +39,11 @@ type Document struct {
 	spans         inside              // the offsets inside a plain object already read, for a rebuilt file
 	rec           *objStmRecord       // set only while ObjectSources reads an object stream
 	spanWork      int                 // words of spans visited to record them, which a test holds linear
+	listed        map[xrefPlace]bool  // object-stream places a section named, though another entry won
+	shadowed      []shadowedEntry     // entries a section gave beside its first for a number
+	tabled        map[int]xrefEntry   // the table a rebuild discarded
+	sec           int                 // the cross-reference section being read
+	xrefShort     bool                // part of the cross-reference information could not be read
 	xrefErr       error               // the account's refusal while entries were being recorded
 	content       contentMemo         // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref       // partition: the references each object names directly
@@ -332,7 +337,7 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	// the part that did decode, and losing them loses pages.
 	dec := d.decodeRaw(s, d.Get)
 	if d.rec != nil {
-		d.rec.dec = dec
+		d.rec.dec, d.rec.stream, d.rec.declared = dec, true, intOr(s.Dict.Get("N"), -1)
 	}
 	if dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) && len(dec.Data) == 0 {
 		// Not remembered as empty: the next lookup is refused the same way.
@@ -385,8 +390,7 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	n := int(n64)
 	acct := d.account()
 	l := newLexer(data[:first], 0, acct)
-	type pair struct{ num, off int }
-	pairs := make([]pair, 0, n)
+	pairs := make([]objStmPair, 0, n)
 	for i := 0; i < n; i++ {
 		t1, err1 := l.next()
 		t2, err2 := l.next()
@@ -403,7 +407,14 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		if off < 0 || off > int64(len(data)) {
 			off = -1
 		}
-		pairs = append(pairs, pair{int(t1.i), int(off)})
+		pairs = append(pairs, objStmPair{int(t1.i), int(off)})
+	}
+	if d.rec != nil {
+		d.rec.pairs, d.rec.walked = pairs, make([]bool, len(pairs))
+		if len(pairs) == n {
+			t, err := l.next()
+			d.rec.more = err != nil || t.kind != tokEOF
+		}
 	}
 	// ⛔⛔ EACH BYTE OF THE DECODED STREAM IS PARSED AT MOST ONCE, AND WHAT IS
 	// BUILT FROM IT IS CHARGED. Every index pair used to name its own offset,
@@ -439,6 +450,7 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		}
 		if d.rec != nil {
 			d.rec.starts = append(d.rec.starts, p.off)
+			d.rec.walked[i] = true
 		}
 		ps := &parser{lex: newLexer(data[p.off:], 0, acct)}
 		obj, err := ps.parseObject()
@@ -463,9 +475,12 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		if parsed[i] != nil {
 			objs[p.num] = parsed[i]
 			if d.rec != nil {
-				d.rec.at[p.num] = p.off
+				d.rec.used[p.num] = i
 			}
 		}
+	}
+	if d.rec != nil {
+		d.rec.parsed = parsed
 	}
 	return objs, nil
 }

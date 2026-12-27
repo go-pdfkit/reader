@@ -18,6 +18,9 @@ func (d *Document) repair() error {
 	d.cache = map[int]Object{}
 	d.objStms = map[int]map[int]Object{}
 	d.pages = nil
+	// What the table being discarded said is kept for [Document.ObjectSources];
+	// what was noted about its sections goes with it.
+	d.tabled, d.listed, d.shadowed, d.xrefShort = d.xref, nil, nil, false
 	d.xref = map[int]xrefEntry{}
 	d.spans = nil
 
