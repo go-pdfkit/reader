@@ -1539,6 +1539,75 @@ doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudg
   file selected by none of them (other than `//go:build ignore`) is an error.
   `budgetcheck.Platforms` was removed.
 
+## The bytes each object was written with
+
+`Document.Get` keeps values, not how they were spelled. A caller that needs the
+spelling (an over-long number that another program reads differently, say) asks
+for the source bytes, since v0.25.0:
+
+```go
+srcs, err := doc.ObjectSources() // []reader.ObjectSource, ascending object number
+for _, s := range srcs {
+    if s.Err != nil {
+        // Something was not read or not used: s.Ref, s.Bytes (may be nil), s.Err.
+        continue
+    }
+    fmt.Printf("%d %d: %q\n", s.Ref.Num, s.Ref.Gen, s.Bytes) // read only
+}
+```
+
+- Where `err` is nil and every `Err` is nil, nothing listed here was left out. An
+  `Err` wraps `ErrUnreadable`, `ErrNotUsed`, `ErrObjectStream`,
+  `ErrCrossReference` or `ErrNoDefinition`.
+- Reported: an entry in use whose object cannot be read, in whole or after its
+  value; other definitions of a number listed more than once in an object stream;
+  an object a stream holds that no cross-reference section puts there; a second,
+  different entry within one section (a hybrid table and its `/XRefStm` count as
+  one); after a rebuild, every other object header outside the objects read, and
+  every entry of the discarded table not found again.
+- Also reported: an object stream that cannot be read in full, or a `/Type` that
+  does not say whether a stream is one; and, as `ErrCrossReference`, a `/Prev`
+  or `/XRefStm` that is there and not followed (zero, negative, outside the
+  file, not a number, already read, unreadable), entries or rows no number or
+  offset can be kept for, a `/W` with more than the three widths, and, after a
+  rebuild, an `obj` keyword whose header the scan cannot number or whose line
+  has a comment sign before it.
+- `ErrNoDefinition` does not wrap `ErrUnreadable`; a caller may ignore it, and
+  only it. It is given only when all of this holds, and at any doubt the report
+  stays `ErrUnreadable`:
+  - the entry's place is offset 0 or past the end of the file (an entry that
+    points at bytes, or into an object stream, never gets it);
+  - no stream of the file could be an object stream defining the number: every
+    stream that says it is one, or has an `/N` or a `/First`, is read and indexed
+    in full, its index holding only digits and white space, `/N` pairs of them;
+  - every `obj` in the bytes of the file, stream data included, other than in
+    `endobj`, ends a plain header (digits, white space, digits, white space,
+    `obj`) with a number up to 8388607 that is not this one; `obj` written with
+    a `#xx` escape is a doubt too;
+  - no stream's extent was guessed for want of a right `/Length`.
+
+  It is therefore rare by design: an ICC profile stream has an `/N` and no index,
+  so a file that embeds one gets `ErrUnreadable`. Some writers leave such
+  entries, often at offset 0.
+- Not covered and not reported: values written directly in a trailer (a direct
+  `/Root` or `/Info` is in no object), definitions replaced by an incremental
+  update, freed objects, objects no entry names in a file that was not rebuilt,
+  text between objects, stream data, and bytes of an object stream its index
+  does not lead to.
+- An object written in the file runs from its `N G obj` header to just after
+  `endobj`, or after the `stream` keyword: stream data is never included. An
+  object held in an object stream (`InObjectStream`) runs to the next object
+  read from that stream, or to its end. The bytes of a report are not parsed.
+- In an encrypted file, strings in an object written in the file are still
+  encrypted; those from an object stream are plain.
+- The work is held to a second account of the size of the document's own, so the
+  budget's `Charge` hook hears about as much again. A refusal, or an object
+  stream of which nothing can be decoded, is an error and nothing is returned. A
+  caller that never asks pays nothing.
+- What a file's updates replaced is not kept by `Open`: `ObjectSources` reads the
+  cross-reference sections again for it, on a third account, and returns that
+  account's refusal for a file with too many to keep.
+
 ## Install
 
 ```sh

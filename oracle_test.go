@@ -149,6 +149,8 @@ func oracleDocument(d *Document) {
 	_ = d.Version()
 	touch("Document.Size")
 	_ = d.Size()
+	touch("Document.ObjectSources")
+	_, _ = d.ObjectSources()
 	touch("Document.Signatures")
 	_, _ = d.Signatures()
 	touch("Document.Partition")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n5 0 obj\n<< /Type /ObjStm /N 4 /First 20 /Length 34 >>\nstream\n2 0 3 0 4 9 2 1     (a (b) c) 123456\nendstream\nendobj\ntrailer\n<< /Root 1 0 R /Size 6 >>\n")
