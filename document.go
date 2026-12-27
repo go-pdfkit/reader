@@ -44,6 +44,8 @@ type Document struct {
 	tabled        map[int]xrefEntry   // the table a rebuild discarded
 	sec           int                 // the cross-reference section being read
 	xrefShort     bool                // part of the cross-reference information could not be read
+	linkPending   bool                // a section was named and has not been read
+	links         []Dict              // the section dictionaries, while the chain is followed
 	xrefErr       error               // the account's refusal while entries were being recorded
 	content       contentMemo         // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref       // partition: the references each object names directly
@@ -380,6 +382,12 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	// has bounded it, and n only once first has.
 	n64 := intOr(s.Dict.Get("N"), 0)
 	first64 := intOr(s.Dict.Get("First"), 0)
+	// A count of none beside an index that holds something is wrong too.
+	if d.rec != nil && n64 == 0 && first64 > 0 && first64 <= int64(len(data)) {
+		l := newLexer(data[:first64], 0, d.account())
+		t, err := l.next()
+		d.rec.more = err != nil || t.kind != tokEOF
+	}
 	if n64 <= 0 || first64 <= 0 || first64 > int64(len(data)) {
 		return objs, nil
 	}

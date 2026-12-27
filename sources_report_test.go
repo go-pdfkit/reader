@@ -48,8 +48,8 @@ func split(t testing.TB, d *Document) (map[int]string, []ObjectSource) {
 }
 
 // marks writes each report as its number and the reasons it wraps: U
-// unreadable, N not used, S object stream, X cross-reference; "stm" says it is
-// held in an object stream.
+// unreadable, N not used, S object stream, X cross-reference, "stm" says it is
+// held in an object stream; D is an entry for an object defined nowhere.
 func marks(reports []ObjectSource) []string {
 	var out []string
 	for _, r := range reports {
@@ -57,7 +57,7 @@ func marks(reports []ObjectSource) []string {
 		for _, c := range []struct {
 			err  error
 			mark string
-		}{{ErrNotUsed, "N"}, {ErrUnreadable, "U"}, {ErrObjectStream, "S"}, {ErrCrossReference, "X"}} {
+		}{{ErrNotUsed, "N"}, {ErrUnreadable, "U"}, {ErrObjectStream, "S"}, {ErrCrossReference, "X"}, {ErrNoDefinition, "D"}} {
 			if errors.Is(r.Err, c.err) {
 				m += c.mark
 			}
@@ -114,9 +114,14 @@ func TestObjectSourcesReportsWhatCannotBeRead(t *testing.T) {
 			if _, ok := clean[8]; ok {
 				t.Errorf("object 8 is read cleanly: %q", clean[8])
 			}
-			wantMarks(t, reports, "8 U")
-			if len(reports) == 1 && !bytes.Contains(reports[0].Bytes, []byte("SECRET")) {
-				t.Errorf("bytes %q", reports[0].Bytes)
+			want := []string{"8 U"}
+			// A header the rebuild cannot number is one it dropped.
+			if text == "8 -1 obj (SECRET) endobj" {
+				want = []string{"0 X", "8 U"}
+			}
+			wantMarks(t, reports, want...)
+			if last := len(reports) - 1; last == len(want)-1 && !bytes.Contains(reports[last].Bytes, []byte("SECRET")) {
+				t.Errorf("bytes %q", reports[last].Bytes)
 			}
 			if clean[9] == "" {
 				t.Error("object 9 is missing")
@@ -156,7 +161,7 @@ func TestObjectSourcesReportsAnEntryTheRebuildLoses(t *testing.T) {
 	d.xref[7] = xrefEntry{kind: 'o', strmNum: 9}
 	d.xref[6] = xrefEntry{kind: 'f'}
 	_, reports := split(t, d)
-	wantMarks(t, reports, "7 U stm", "8 U")
+	wantMarks(t, reports, "7 D stm", "8 D")
 	if len(reports) == 2 && (reports[0].Bytes != nil || !bytes.HasPrefix(reports[1].Bytes, []byte("9 0 obj"))) {
 		t.Errorf("bytes %q and %q", reports[0].Bytes, reports[1].Bytes)
 	}
@@ -206,11 +211,11 @@ func TestObjectSourcesReportsASecondEntryOfOneSection(t *testing.T) {
 	}
 	// The table's own entry for 3 comes first; the second offset and the free
 	// entry disagree with it, and the repeat of it does not.
-	wantMarks(t, reports, "3 N")
+	wantMarks(t, reports, "3 N", "3 N")
 	if clean[3] != "3 0 obj\n(first)\nendobj" {
 		t.Errorf("object 3: %q", clean[3])
 	}
-	if len(reports) == 1 && !bytes.HasPrefix(reports[0].Bytes, []byte("3 0 obj (SECRET)")) {
+	if len(reports) == 2 && !bytes.HasPrefix(reports[0].Bytes, []byte("3 0 obj (SECRET)")) {
 		t.Errorf("bytes %q", reports[0].Bytes)
 	}
 }
@@ -264,7 +269,7 @@ func TestObjectSourcesReportsAContainerThatDisagrees(t *testing.T) {
 	d.xref[8] = d.xref[1]
 	d.xref[7] = xrefEntry{kind: 'o', strmNum: 3}
 	_, reports := split(t, d)
-	wantMarks(t, reports, "7 U stm", "8 U", "8 N stm")
+	wantMarks(t, reports, "7 D stm", "8 U", "8 N stm")
 
 	// The same, where an older section did have it there: an update.
 	d = stmFile(t, 1, "8 0 ", "(old) ")
@@ -386,7 +391,7 @@ func TestObjectSourcesSaysOffsetZero(t *testing.T) {
 	b.obj(9, "(nine)")
 	b.offsets[8] = 0
 	_, reports := split(t, opened(t, b.table("/Root 1 0 R")))
-	wantMarks(t, reports, "8 U")
+	wantMarks(t, reports, "8 D")
 	if len(reports) == 1 && !strings.HasSuffix(reports[0].Err.Error(), "offset 0") {
 		t.Errorf("err %v", reports[0].Err)
 	}
@@ -486,5 +491,283 @@ func TestObjectSourcesReportsEntriesLostAtOneOffset(t *testing.T) {
 	b.offsets[7], b.offsets[8] = 999999, 999999
 	d := opened(t, b.table("/Root 1 0 R"))
 	_, reports := split(t, d)
-	wantMarks(t, reports, "7 U", "8 U")
+	wantMarks(t, reports, "7 D", "8 D")
+}
+
+// A link to another section that is not followed is reported, whatever stopped
+// it, unless the section it names was read all the same.
+func TestObjectSourcesReportsEveryLinkNotFollowed(t *testing.T) {
+	plain := func(trailer string) []byte {
+		b := newBuilder()
+		b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+		b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+		return b.table("/Root 1 0 R " + trailer)
+	}
+	// A hybrid file whose /XRefStm stream has a link of its own.
+	inner := func(link string) []byte {
+		b := newBuilder()
+		b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+		b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+		at := b.buf.Len()
+		b.streamObj(3, "/Type /XRef /Size 4 /W [1 4 2] /Index [0 1] "+link, []byte{0, 0, 0, 0, 0, 0, 0})
+		return b.table(fmt.Sprintf("/Root 1 0 R /XRefStm %d", at))
+	}
+	self := plain("/Prev 000000")
+	self = replaceAll(self, "/Prev 000000", fmt.Sprintf("/Prev %06d", bytes.Index(self, []byte("xref"))))
+	visited := plain("/XRefStm 000000")
+	visited = replaceAll(visited, "/XRefStm 000000", fmt.Sprintf("/XRefStm %06d", bytes.Index(visited, []byte("xref"))))
+	// The older section is named by the table and, again, by its /XRefStm.
+	b := newBuilder()
+	b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+	older := b.buf.Len()
+	fmt.Fprintf(&b.buf, "xref\n1 2\n%010d 00000 n \n%010d 00000 n \ntrailer\n<< /Root 1 0 R >>\n", b.offsets[1], b.offsets[2])
+	at := b.buf.Len()
+	b.streamObj(3, fmt.Sprintf("/Type /XRef /Size 4 /W [1 4 2] /Index [0 1] /Prev %d", older), []byte{0, 0, 0, 0, 0, 0, 0})
+	both := b.table(fmt.Sprintf("/Root 1 0 R /XRefStm %d /Prev %d", at, older))
+	for name, c := range map[string]struct {
+		file []byte
+		want []string
+	}{
+		"an older section at zero":                           {plain("/Prev 0"), []string{"0 X"}},
+		"an older section below zero":                        {plain("/Prev -5"), []string{"0 X"}},
+		"a hybrid section at zero":                           {plain("/XRefStm 0"), []string{"0 X"}},
+		"a hybrid section below zero":                        {plain("/XRefStm -5"), []string{"0 X"}},
+		"an older section outside the file":                  {plain("/Prev 99999999"), []string{"0 X"}},
+		"an older section at nothing":                        {plain("/Prev 3"), []string{"0 X"}},
+		"a section that names itself":                        {self, []string{"0 X"}},
+		"a hybrid section already visited":                   {visited, []string{"0 X"}},
+		"inside a hybrid section, an older one that is read": {both, nil},
+		"inside a hybrid section, to nothing":                {inner("/Prev 0"), []string{"0 X"}},
+		"inside a hybrid section, elsewhere":                 {inner("/XRefStm 9"), []string{"0 X"}},
+		"inside a hybrid section, not a number":              {inner("/Prev /No"), []string{"0 X"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, reports := split(t, opened(t, c.file))
+			wantMarks(t, reports, c.want...)
+		})
+	}
+}
+
+// An older section that put the number in the same stream does not silence the
+// entry the section being read passes over.
+func TestObjectSourcesReportsWhatAHybridSectionHidesAfterAnUpdate(t *testing.T) {
+	b := newBuilder()
+	b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+	b.streamObj(3, "/Type /ObjStm /N 1 /First 4", []byte("5 0 (SECRET) "))
+	row := []byte{2, 0, 0, 0, 3, 0, 0}
+	older := b.buf.Len()
+	b.streamObj(7, "/Type /XRef /Size 8 /W [1 4 2] /Index [5 1]", row)
+	at := b.buf.Len()
+	b.streamObj(4, "/Type /XRef /Size 8 /W [1 4 2] /Index [5 1]", row)
+	d := opened(t, b.table(fmt.Sprintf("/Root 1 0 R /XRefStm %d /Prev %d", at, older)))
+	_, reports := split(t, d)
+	if d.Repaired() {
+		t.Fatal("rebuilt")
+	}
+	wantMarks(t, reports, "5 N stm")
+}
+
+// One section that gives a number as in use and then as free.
+func TestObjectSourcesReportsAFreeEntryAfterOneInUse(t *testing.T) {
+	b := newBuilder()
+	b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+	b.obj(3, "(SECRET)")
+	d := opened(t, replaceAll(b.table("/Root 1 0 R"), "trailer", "3 1\n0000000000 00000 f \ntrailer"))
+	_, reports := split(t, d)
+	wantMarks(t, reports, "3 N")
+}
+
+// An object stream may give its /Type by reference.
+func TestObjectSourcesReadsAnObjectStreamWhoseTypeIsAReference(t *testing.T) {
+	file := func(typ, rest string) []byte {
+		const data = "5 0 (SECRET) "
+		b := newBuilder()
+		b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+		b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+		b.streamObj(3, typ+" /N 1 /First 4", []byte(data))
+		b.obj(7, rest)
+		return b.table("/Root 1 0 R")
+	}
+	for _, c := range []struct {
+		name, typ, seven string
+		rebuilt          bool
+		read             string
+		want             []string
+	}{
+		{"in a table file", "/Type 7 0 R", "/ObjStm", false, "", []string{"5 N stm"}},
+		{"in a rebuilt file", "/Type 7 0 R", "/ObjStm", true, "(SECRET) ", nil},
+		{"a type that cannot be found", "/Type 99 0 R", "null", false, "", []string{"3 S"}},
+		{"a type that is not a name", "/Type (ObjStm)", "null", true, "", []string{"3 S"}},
+		{"no type", "", "null", true, "", []string{"3 S"}},
+		{"another type", "/Type 7 0 R", "/Other", true, "", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := file(c.typ, c.seven)
+			if c.rebuilt {
+				f = withoutStartxref(f)
+			}
+			d := opened(t, f)
+			clean, reports := split(t, d)
+			if d.Repaired() != c.rebuilt {
+				t.Fatalf("rebuilt: %v", d.Repaired())
+			}
+			if clean[5] != c.read {
+				t.Errorf("object 5: %q, want %q", clean[5], c.read)
+			}
+			wantMarks(t, reports, c.want...)
+		})
+	}
+}
+
+// The file is searched as it reads, deciphered: a number that an encrypted
+// object stream lists is defined, and one that nothing lists is not.
+func TestObjectSourcesSearchesAnEncryptedFileForDefinitions(t *testing.T) {
+	d, err := OpenWithPassword(protectedFile(t, true, Encryption{UserPassword: "hunter2"}), "hunter2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := 0
+	for num, e := range d.xref {
+		if e.kind == 'o' && (packed == 0 || num < packed) {
+			packed = num
+		}
+	}
+	if packed == 0 {
+		t.Fatal("nothing is in an object stream")
+	}
+	d.xref[packed], d.xref[999] = xrefEntry{kind: 'n'}, xrefEntry{kind: 'n'}
+	delete(d.cache, packed)
+	d.repaired = true // or the wrong offset would rebuild the table
+	_, reports := split(t, d)
+	got := map[int][]string{}
+	for i, m := range marks(reports) {
+		if n := reports[i].Ref.Num; (n == packed || n == 999) && !errors.Is(reports[i].Err, ErrNotUsed) {
+			got[n] = append(got[n], m)
+		}
+	}
+	for n, want := range map[int]string{packed: fmt.Sprint(packed, " U"), 999: "999 D"} {
+		if !slices.Equal(got[n], []string{want}) {
+			t.Errorf("object %d: reports %q, want %q", n, got[n], want)
+		}
+	}
+}
+
+// An entry that leads nowhere is told apart only where the file defines no such
+// object. Each file here has an entry for 8 at offset 0, and then some text.
+func TestObjectSourcesTellsWhatIsDefinedNowhere(t *testing.T) {
+	stm := func(num int, dict, data string) string {
+		return fmt.Sprintf("%d 0 obj\n<< %s /Length %d >>\nstream\n%s\nendstream\nendobj", num, dict, len(data), data)
+	}
+	const objStm, pair = "/Type /ObjStm /N 1 /First 4", "8 0 (SECRET)"
+	for _, c := range []struct {
+		name, text, want string
+	}{
+		{"nothing", "", "8 D"},
+		{"a header inside a string", "3 0 obj (8 0 obj) endobj", "8 U"},
+		{"a header with a comment in it", "8 %c\n0 obj (SECRET) endobj", "8 U"},
+		{"a header behind a comment ending in a number", "8 %5\n0 obj (SECRET) endobj", "8 U"},
+		{"a header with no generation", "8 -1 obj (SECRET) endobj", "8 U"},
+		{"obj as a word inside an object", "3 0 obj (an obj here) endobj", "8 D"},
+		{"an object stream nothing names", stm(3, objStm, pair), "8 U"},
+		{"an object stream that was replaced", stm(3, objStm, pair) + "\n3 0 obj (new) endobj", "8 U"},
+		{"an object stream that lists another", stm(3, objStm, "7 0 (SECRET)"), "8 D"},
+		{"its type by reference", stm(3, "/Type 4 0 R /N 1 /First 4", pair) + "\n4 0 obj /ObjStm endobj", "8 U"},
+		{"no type", stm(3, "/N 1 /First 4", pair), "8 U"},
+		{"its offset by reference", stm(3, "/Type /ObjStm /N 1 /First 4 0 R", pair) + "\n4 0 obj 4 endobj", "8 U"},
+		{"no offset", stm(3, "/Type /ObjStm /N 1", pair), "8 U"},
+		{"an offset outside it", stm(3, "/Type /ObjStm /N 1 /First 400", pair), "8 U"},
+		{"an index that is not numbers", stm(3, objStm, "x y (SECRET)"), "8 U"},
+		{"half a pair", stm(3, "/Type /ObjStm /N 1 /First 2", pair), "8 U"},
+		{"an index that does not lex", stm(3, "/Type /ObjStm /N 1 /First 4", ")))) (SECRET)"), "8 U"},
+		{"a filter nobody has", stm(3, objStm+" /Filter /Nope", pair), "8 U"},
+		{"a stream of another type", stm(3, "/Type /Other /N 1 /First 4", pair), "8 D"},
+		{"a stream of no type that is no object stream", stm(3, "", pair), "8 D"},
+		{"a stream with no end", "3 0 obj\n<< /Length 4 >>\nstream\n8 0 (SECRET)", "8 U"},
+		{"an object that cannot be read", "3 0 obj << /Z 5-3 >> endobj", "8 D"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newBuilder()
+			b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+			b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+			b.obj(9, "(nine)")
+			b.offsets[8] = 0
+			b.buf.WriteString(c.text + "\n")
+			d := opened(t, b.table("/Root 1 0 R"))
+			// The entry is put in after the reading, so that a rebuild does not
+			// take what the text defines.
+			d.xref[8] = xrefEntry{kind: 'n'}
+			delete(d.cache, 8)
+			d.repaired = true
+			_, reports := split(t, d)
+			var got []string
+			for i, m := range marks(reports) {
+				if reports[i].Ref.Num == 8 && !errors.Is(reports[i].Err, ErrNotUsed) {
+					got = append(got, m)
+				}
+			}
+			if !slices.Equal(got, []string{c.want}) {
+				t.Errorf("reports %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestObjectSourcesReportsAHeaderTheRebuildCannotNumber(t *testing.T) {
+	head := "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n"
+	for _, c := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"nothing", "", nil},
+		{"a comment before the keyword", "5 0 %c\nobj (SECRET) endobj\n", []string{"0 X"}},
+		{"a comment between the numbers", "5 %c\n0 obj (SECRET) endobj\n", []string{"0 X"}},
+		{"a number too long to read", "00000000005 0 obj (SECRET) endobj\n", []string{"0 X"}},
+		{"a number taken from a comment", "7 %x 3\n0 obj (SECRET) endobj\n", []string{"0 X"}},
+		{"inside an object", "5 0 obj (a obj %c obj) endobj\n", nil},
+		{"part of a name", "/Nobj\n", nil},
+		{"part of a word", "objects\n", nil},
+		{"at the start of a line", "%c\n5 0 obj (SECRET) endobj\n", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, reports := split(t, opened(t, []byte(head+c.text)))
+			wantMarks(t, reports, c.want...)
+		})
+	}
+}
+
+// A /W of more than three widths: only three are read, so a fourth that is not
+// zero puts the rows somewhere else than the writer did.
+func TestObjectSourcesReportsWidthsItDoesNotRead(t *testing.T) {
+	for _, c := range []struct {
+		name, widths string
+		want         []string
+	}{
+		{"three", "1 4 2", nil},
+		{"a fourth of nothing", "1 4 2 0", nil},
+		{"a fourth", "1 4 2 1", []string{"0 X"}},
+		{"a fourth that is no number", "1 4 2 /x", []string{"0 X"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newBuilder()
+			b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+			b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+			at := b.buf.Len()
+			var rows []byte
+			for _, off := range []int{0, b.offsets[1], b.offsets[2], at} {
+				kind := byte(1)
+				if off == 0 {
+					kind = 0
+				}
+				rows = append(rows, kind, 0, 0, byte(off>>8), byte(off), 0, 0)
+			}
+			b.streamObj(3, "/Type /XRef /Size 4 /Root 1 0 R /W ["+c.widths+"]", rows)
+			fmt.Fprintf(&b.buf, "startxref\n%d\n%%%%EOF\n", at)
+			d := opened(t, b.buf.Bytes())
+			_, reports := split(t, d)
+			wantMarks(t, reports, c.want...)
+		})
+	}
 }

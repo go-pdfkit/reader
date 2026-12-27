@@ -33,6 +33,11 @@ var (
 	// ErrUnreadable: the text of this definition cannot be read, in whole or
 	// after its value. The document reads null where it cannot read the value.
 	ErrUnreadable = errors.New("reader: the object cannot be read")
+	// ErrNoDefinition: a cross-reference entry leads to no readable object, and
+	// the file defines that number nowhere: no "N G obj" header in it and no
+	// object stream in it names it. It does not wrap [ErrUnreadable], and a
+	// caller that only needs what the file defines may ignore it, and only it.
+	ErrNoDefinition = errors.New("reader: the entry points at nothing and the file defines no such object")
 	// ErrNotUsed: another definition of this number, or none, is the one the
 	// document reads.
 	ErrNotUsed = errors.New("reader: not the definition the document reads")
@@ -56,7 +61,8 @@ var (
 // Reported, with an Err:
 //
 //   - a cross-reference entry in use whose object cannot be read, in whole or
-//     after its value ([ErrUnreadable]);
+//     after its value ([ErrUnreadable]), or, when the file defines that number
+//     nowhere, [ErrNoDefinition] in its place;
 //   - every definition of a number that an object stream lists more than once,
 //     other than the one read ([ErrNotUsed]);
 //   - an object an object stream holds that no cross-reference section puts
@@ -66,19 +72,28 @@ var (
 //   - where the document was rebuilt, every "N G obj" header in the file that is
 //     not the one read and is not inside an object that was read
 //     ([ErrNotUsed]), and every entry of the discarded table whose number the
-//     rebuild did not find ([ErrUnreadable]);
+//     rebuild did not find ([ErrUnreadable] or [ErrNoDefinition]);
 //   - an object stream that is not a stream or that cannot be decoded or indexed
-//     in full ([ErrObjectStream]), and cross-reference information that cannot
-//     be read in full ([ErrCrossReference]).
+//     in full, and a stream whose /Type does not say whether it is one
+//     ([ErrObjectStream]);
+//   - cross-reference information that cannot be read in full
+//     ([ErrCrossReference]): a /Prev or /XRefStm that is there and not followed,
+//     whatever the reason, the offset having been read already included; entries
+//     or rows no number or offset can be kept for; a /W with more than the three
+//     widths; and, where the document was rebuilt, an obj keyword outside the
+//     objects read whose header the scan cannot number, or has a comment sign
+//     before it on its line.
 //
-// An entry in use at offset 0, which some writers leave for an object they did
-// not write, is reported like any other; the text of its Err gives the offset,
-// "offset 0".
+// [ErrNoDefinition] is given when the file has no "N G obj" header for the
+// number and no object stream in it names it. Some writers leave such entries,
+// often at offset 0. Where the file cannot be searched well enough to say so,
+// the report stays [ErrUnreadable].
 //
-// Not covered, and not reported: the definitions an incremental update replaced,
-// which are legitimate and not returned; freed objects; in a file that was not
-// rebuilt, objects no cross-reference entry names; text between objects, after
-// endobj; stream data, and anything after a stream keyword; the bytes of an
+// Not covered, and not reported: values written directly in a trailer, a direct
+// /Root or /Info being in no object; the definitions an incremental update
+// replaced, which are legitimate and not returned; freed objects; in a file that
+// was not rebuilt, objects no cross-reference entry names; text between objects,
+// after endobj; stream data, and anything after a stream keyword; the bytes of an
 // object stream that no pair of its index leads to.
 //
 // For an object written in the file and read, Bytes starts at the offset its
@@ -141,7 +156,21 @@ func (d *Document) ObjectSources() ([]ObjectSource, error) {
 			if s, ok := ToStream(d.cache[num]); ok && s.Dict.Get("Type") == Object(Name("ObjStm")) {
 				held[num] = held[num]
 			}
+			if s, ok := ToStream(d.cache[num]); ok {
+				src, is := d.typeByReference(num, s)
+				if is {
+					held[num] = held[num]
+				}
+				if src.Err != nil {
+					out.add(src)
+				}
+			}
 		}
+	}
+	// A place that a section gave and passed over is no ordinary update,
+	// whatever an older section says of it.
+	for _, s := range d.shadowed {
+		delete(d.listed, xrefPlace{s.num, s.e.strmNum})
 	}
 	// So is a stream that only a passed-over entry names.
 	for _, s := range d.shadowed {
@@ -160,7 +189,11 @@ func (d *Document) ObjectSources() ([]ObjectSource, error) {
 	d.passedOver(&out)
 	if d.repaired {
 		d.rebuiltAway(&out)
+		if d.headersMissed() {
+			d.xrefShort = true
+		}
 	}
+	d.tellUndefined(&out)
 	if d.xrefShort {
 		out.add(ObjectSource{Err: ErrCrossReference})
 	}
@@ -225,6 +258,9 @@ func (l *sourceList) bound(buf []byte) {
 func (d *Document) passedOver(out *sourceList) {
 	for _, s := range d.shadowed {
 		used := d.xref[s.num]
+		if s.e.kind == 'f' {
+			out.add(ObjectSource{Ref: Ref{Num: s.num}, Err: fmt.Errorf("%w: its section also marks it free", ErrNotUsed)})
+		}
 		if s.e.kind == 'n' && (used.kind != 'n' || used.offset != s.e.offset) {
 			out.addAt(ObjectSource{Ref: Ref{Num: s.num, Gen: s.e.gen}, Err: ErrNotUsed}, s.e.offset)
 		}
@@ -253,6 +289,45 @@ func (d *Document) rebuiltAway(out *sourceList) {
 		} else {
 			src.Err = fmt.Errorf("%w: the rebuild found no object for its entry at offset %d", ErrUnreadable, e.offset)
 			out.addAt(src, e.offset)
+		}
+	}
+}
+
+// headersMissed reports whether the scan a rebuild makes may have missed an
+// object header, or given one another number than its own: an obj keyword,
+// outside every object that was read, that is not read back to "N G", or whose
+// line has a comment sign before the numbers.
+func (d *Document) headersMissed() bool {
+	b, obj := d.buf, []byte("obj")
+	seen, percent, eol := 0, -1, -1
+	for i := 0; ; {
+		j := bytes.Index(b[i:], obj)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		i = at + 3
+		// Part of a longer word, or of a name: no header ends in it.
+		if (i < len(b) && isRegular(b[i])) || at == 0 || !isSpace(b[at-1]) {
+			continue
+		}
+		h, ok := headerBefore(b, at)
+		if !ok {
+			if !d.insideRead(at) {
+				return true
+			}
+			continue
+		}
+		for ; seen < h.offset; seen++ {
+			switch b[seen] {
+			case '%':
+				percent = seen
+			case '\r', '\n':
+				eol = seen
+			}
+		}
+		if percent > eol && !d.insideRead(h.offset) {
+			return true
 		}
 	}
 }
@@ -292,6 +367,28 @@ func (d *Document) readEveryObject() error {
 		return d.structureRefusal()
 	}
 	return nil
+}
+
+// typeByReference looks at a stream whose /Type is not written as a name. is
+// says that it is an object stream; src has an error when it may be one and
+// that cannot be told.
+func (d *Document) typeByReference(num int, s *Stream) (src ObjectSource, is bool) {
+	typ := s.Dict.Get("Type")
+	if _, ok := typ.(Name); ok {
+		return src, false
+	}
+	_, counted := ToInt(s.Dict.Get("N"))
+	_, indexed := ToInt(s.Dict.Get("First"))
+	// A reference that cannot be followed leaves what is not a name; a refusal
+	// is remembered by the account, and ends the call.
+	typ, _ = d.Resolve(typ)
+	if name, ok := typ.(Name); ok {
+		return src, name == "ObjStm"
+	}
+	if s.Dict.Get("Type") != Object(Null{}) || (counted && indexed) {
+		src = ObjectSource{Ref: Ref{Num: num}, Err: fmt.Errorf("%w: its /Type does not say whether it is one", ErrObjectStream)}
+	}
+	return src, false
 }
 
 // unreadableAt reports the entry e, at whose offset object num cannot be read.

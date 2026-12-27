@@ -73,9 +73,14 @@ func (d *Document) loadXref() error {
 		if err != nil {
 			return err
 		}
+		d.linkPending = false
 		d.mergeTrailer(tr)
 		// A hybrid file keeps a second, stream-shaped section for the objects
 		// its table deliberately hides from old readers.
+		// One already visited is not followed again.
+		if x, ok := ToInt(tr.Get("XRefStm")); ok && seen[x] {
+			d.xrefShort = true
+		}
 		if x, ok := ToInt(tr.Get("XRefStm")); ok && x > 0 && !seen[x] {
 			seen[x] = true
 			if hy, err := d.readXrefSection(x); err == nil {
@@ -91,7 +96,9 @@ func (d *Document) loadXref() error {
 			break
 		}
 		off = p
+		d.linkPending = true
 	}
+	d.noteLinks(seen)
 	if n == maxXrefSections {
 		d.xrefShort = true
 	}
@@ -99,6 +106,22 @@ func (d *Document) loadXref() error {
 		return fmt.Errorf("reader: the cross-reference table is empty")
 	}
 	return nil
+}
+
+// noteLinks notes every offset that a section, the stream an /XRefStm names
+// included, gives for another section where no section was read. One that is
+// not a number is noted by noteUnusableOffset; one that names a section read is
+// followed already.
+func (d *Document) noteLinks(seen map[int64]bool) {
+	for _, tr := range d.links {
+		for _, key := range []Name{"XRefStm", "Prev"} {
+			d.noteUnusableOffset(tr, key)
+			if x, ok := ToInt(tr.Get(key)); ok && !seen[x] {
+				d.xrefShort = true
+			}
+		}
+	}
+	d.links = nil
 }
 
 // noteUnusableOffset notes a section offset a trailer gives that is not a
@@ -113,6 +136,7 @@ func (d *Document) noteUnusableOffset(tr Dict, key Name) {
 // mergeTrailer keeps the first value seen for each key, sections being read
 // newest first.
 func (d *Document) mergeTrailer(tr Dict) {
+	d.links = append(d.links, tr)
 	if d.trailer == nil {
 		d.trailer = Dict{}
 	}
@@ -147,6 +171,10 @@ func (d *Document) setEntry(num int, e xrefEntry) {
 			d.listed[xrefPlace{num, e.strmNum}] = true
 		}
 	} else if old != e && e.kind != 'f' && d.recordXref() {
+		d.shadowed = append(d.shadowed, shadowedEntry{num, e})
+	}
+	// A free entry after one in use, in the same section, disagrees with it too.
+	if old.sec == e.sec && old.kind != 'f' && e.kind == 'f' && d.recordXref() {
 		d.shadowed = append(d.shadowed, shadowedEntry{num, e})
 	}
 }
@@ -275,6 +303,7 @@ func (d *Document) readXrefStream(s *Stream) (Dict, error) {
 		return nil, fmt.Errorf("reader: the cross-reference stream's /W entries are all zero")
 	}
 	d.noteDeclared(index, len(data)/row)
+	d.noteWidths(s.Dict)
 	pos := 0
 	for i := 0; i+1 < len(index); i += 2 {
 		for k := 0; k < index[i+1]; k++ {
@@ -303,6 +332,21 @@ func (d *Document) noteDeclared(index []int, carried int) {
 			d.xrefShort = true
 		}
 		carried -= index[i+1]
+	}
+	// Rows past the ones /Index declares are not read.
+	if carried > 0 {
+		d.xrefShort = true
+	}
+}
+
+// noteWidths notes a /W that has, after the three widths that are read, one
+// that is not zero.
+func (d *Document) noteWidths(dict Dict) {
+	w, _ := ToArray(dict.Get("W"))
+	for i := 3; i < len(w); i++ {
+		if w[i] != Object(Integer(0)) {
+			d.xrefShort = true
+		}
 	}
 }
 

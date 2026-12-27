@@ -481,7 +481,7 @@ func FuzzObjectSources(f *testing.F) {
 				t.Fatalf("object %d after object %d", s.Ref.Num, srcs[i-1].Ref.Num)
 			}
 			if s.Err != nil {
-				if !errors.Is(s.Err, ErrUnreadable) && !errors.Is(s.Err, ErrNotUsed) && !errors.Is(s.Err, ErrObjectStream) && !errors.Is(s.Err, ErrCrossReference) {
+				if !errors.Is(s.Err, ErrUnreadable) && !errors.Is(s.Err, ErrNotUsed) && !errors.Is(s.Err, ErrObjectStream) && !errors.Is(s.Err, ErrCrossReference) && !errors.Is(s.Err, ErrNoDefinition) {
 					t.Fatalf("object %d: no reason: %v", s.Ref.Num, s.Err)
 				}
 				continue

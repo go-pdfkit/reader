@@ -20,7 +20,9 @@ func (d *Document) repair() error {
 	d.pages = nil
 	// What the table being discarded said is kept for [Document.ObjectSources];
 	// what was noted about its sections goes with it.
-	d.tabled, d.listed, d.shadowed, d.xrefShort = d.xref, nil, nil, false
+	// A section that was named and not read stays reported.
+	d.tabled, d.listed, d.shadowed, d.xrefShort = d.xref, nil, nil, d.linkPending
+	d.links = nil
 	d.xref = map[int]xrefEntry{}
 	d.spans = nil
 
@@ -234,6 +236,12 @@ func (d *Document) indexObjectStreams() {
 		}
 		if t, ok := ToName(s.Dict.Get("Type")); ok && t == "ObjStm" {
 			found = append(found, located{d.xref[num].offset, num})
+		}
+		// The type may be written by reference.
+		if r, ok := s.Dict.Get("Type").(Ref); ok {
+			if t, err := d.Get(r); err == nil && t == Object(Name("ObjStm")) {
+				found = append(found, located{d.xref[num].offset, num})
+			}
 		}
 	}
 	slices.SortFunc(found, func(a, b located) int { return cmp.Compare(b.offset, a.offset) })

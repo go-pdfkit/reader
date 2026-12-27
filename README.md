@@ -1557,22 +1557,31 @@ for _, s := range srcs {
 ```
 
 - Where `err` is nil and every `Err` is nil, nothing listed here was left out. An
-  `Err` wraps `ErrUnreadable`, `ErrNotUsed`, `ErrObjectStream` or
-  `ErrCrossReference`.
+  `Err` wraps `ErrUnreadable`, `ErrNotUsed`, `ErrObjectStream`,
+  `ErrCrossReference` or `ErrNoDefinition`.
 - Reported: an entry in use whose object cannot be read, in whole or after its
   value; other definitions of a number listed more than once in an object stream;
   an object a stream holds that no cross-reference section puts there; a second,
   different entry within one section (a hybrid table and its `/XRefStm` count as
   one); after a rebuild, every other object header outside the objects read, and
-  every entry of the discarded table not found again; object streams and
-  cross-reference information that cannot be read in full.
-- An entry in use at offset 0, which some writers leave for an object they did
-  not write, is reported like any other; the text of its `Err` gives
-  "offset 0".
-- Not covered and not reported: definitions replaced by an incremental update,
-  freed objects, objects no entry names in a file that was not rebuilt, text
-  between objects, stream data, and bytes of an object stream its index does not
-  lead to.
+  every entry of the discarded table not found again.
+- Also reported: an object stream that cannot be read in full, or a `/Type` that
+  does not say whether a stream is one; and, as `ErrCrossReference`, a `/Prev`
+  or `/XRefStm` that is there and not followed (zero, negative, outside the
+  file, not a number, already read, unreadable), entries or rows no number or
+  offset can be kept for, a `/W` with more than the three widths, and, after a
+  rebuild, an `obj` keyword whose header the scan cannot number or whose line
+  has a comment sign before it.
+- `ErrNoDefinition` is an entry that leads to no object when the file defines
+  that number nowhere: no `N G obj` header, and no object stream names it. Some
+  writers leave such entries, often at offset 0. It does not wrap
+  `ErrUnreadable`; a caller may ignore it, and only it. Where the file cannot
+  be searched well enough to say so, the report stays `ErrUnreadable`.
+- Not covered and not reported: values written directly in a trailer (a direct
+  `/Root` or `/Info` is in no object), definitions replaced by an incremental
+  update, freed objects, objects no entry names in a file that was not rebuilt,
+  text between objects, stream data, and bytes of an object stream its index
+  does not lead to.
 - An object written in the file runs from its `N G obj` header to just after
   `endobj`, or after the `stream` keyword: stream data is never included. An
   object held in an object stream (`InObjectStream`) runs to the next object
