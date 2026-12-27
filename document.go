@@ -37,6 +37,7 @@ type Document struct {
 	budget        DecodeBudget
 	acct          *parseMeter         // THE account: everything this document scans or builds from the file, together
 	spans         inside              // the offsets inside a plain object already read, for a rebuilt file
+	rec           *objStmRecord       // set only while ObjectSources reads an object stream
 	spanWork      int                 // words of spans visited to record them, which a test holds linear
 	xrefErr       error               // the account's refusal while entries were being recorded
 	content       contentMemo         // the last large content stream decoded, for pages that share it
@@ -330,6 +331,9 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	// An object stream that stops in the middle still holds whole objects in
 	// the part that did decode, and losing them loses pages.
 	dec := d.decodeRaw(s, d.Get)
+	if d.rec != nil {
+		d.rec.dec = dec
+	}
 	if dec.Recovered && errors.Is(dec.Cause, ErrOverBudget) && len(dec.Data) == 0 {
 		// Not remembered as empty: the next lookup is refused the same way.
 		delete(d.objStms, num)
@@ -433,6 +437,9 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 		if p.off < end {
 			continue
 		}
+		if d.rec != nil {
+			d.rec.starts = append(d.rec.starts, p.off)
+		}
 		ps := &parser{lex: newLexer(data[p.off:], 0, acct)}
 		obj, err := ps.parseObject()
 		// ⛔ A PAIR THAT FAILS HAS STILL READ ITS BYTES: the span moves past
@@ -455,6 +462,9 @@ func (d *Document) objectStream(num int) (map[int]Object, error) {
 	for i, p := range pairs {
 		if parsed[i] != nil {
 			objs[p.num] = parsed[i]
+			if d.rec != nil {
+				d.rec.at[p.num] = p.off
+			}
 		}
 	}
 	return objs, nil

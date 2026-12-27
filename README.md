@@ -1539,6 +1539,33 @@ doc, _ := reader.OpenWithOptions(data, reader.WithDecodeBudget(reader.DecodeBudg
   file selected by none of them (other than `//go:build ignore`) is an error.
   `budgetcheck.Platforms` was removed.
 
+## The bytes each object was written with
+
+`Document.Get` keeps values, not how they were spelled. A caller that needs the
+spelling (an over-long number that another program reads differently, say) asks
+for the source bytes, since v0.25.0:
+
+```go
+srcs, err := doc.ObjectSources() // []reader.ObjectSource, ascending object number
+for _, s := range srcs {
+    fmt.Printf("%d %d: %q\n", s.Ref.Num, s.Ref.Gen, s.Bytes) // read only
+}
+```
+
+- One entry per object the live cross-reference information resolves, after any
+  incremental update or rebuild, located with the offsets and the object-stream
+  index the document itself parses with.
+- An object written in the file runs from its `N G obj` header to just after
+  `endobj`, or after the `stream` keyword: stream data is never included. An
+  object held in an object stream (`InObjectStream`) runs to the next object
+  read from that stream, or to its end.
+- In an encrypted file, strings in an object written in the file are still
+  encrypted; those from an object stream are plain.
+- The work is held to a second account of the size of the document's own, so the
+  budget's `Charge` hook hears about as much again. A refusal, or an object
+  stream that cannot be decoded, is an error and nothing is returned. A caller
+  that never asks pays nothing.
+
 ## Install
 
 ```sh

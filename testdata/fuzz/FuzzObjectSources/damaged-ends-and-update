@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n2 0 obj 1.0000000000000000000000001 3 0 obj endobj\n4 0 obj << /Length 9 >> stream\nabc\n5 0 obj [ 1 2 %stream\n] junk\n2 1 obj -0.0 endobj\ntrailer\n<< /Root 1 0 R >>\n")
