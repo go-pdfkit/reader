@@ -160,8 +160,13 @@ func (d *Document) setEntry(num int, e xrefEntry) {
 		}
 		return
 	}
-	// What loses is noted for [Document.ObjectSources], and charged like any
-	// other entry.
+	// What loses is of use to [Document.ObjectSources] alone, which reads the
+	// sections again for it: a file of many updates costs Open nothing here.
+	if !d.noting {
+		d.passed = true
+		return
+	}
+	// It is charged like any other entry.
 	if old.sec != e.sec {
 		// An older section's entry: an ordinary update replaced it.
 		if e.kind == 'o' && d.recordXref() {

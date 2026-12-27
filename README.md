@@ -1572,11 +1572,23 @@ for _, s := range srcs {
   offset can be kept for, a `/W` with more than the three widths, and, after a
   rebuild, an `obj` keyword whose header the scan cannot number or whose line
   has a comment sign before it.
-- `ErrNoDefinition` is an entry that leads to no object when the file defines
-  that number nowhere: no `N G obj` header, and no object stream names it. Some
-  writers leave such entries, often at offset 0. It does not wrap
-  `ErrUnreadable`; a caller may ignore it, and only it. Where the file cannot
-  be searched well enough to say so, the report stays `ErrUnreadable`.
+- `ErrNoDefinition` does not wrap `ErrUnreadable`; a caller may ignore it, and
+  only it. It is given only when all of this holds, and at any doubt the report
+  stays `ErrUnreadable`:
+  - the entry's place is offset 0 or past the end of the file (an entry that
+    points at bytes, or into an object stream, never gets it);
+  - no stream of the file could be an object stream defining the number: every
+    stream that says it is one, or has an `/N` or a `/First`, is read and indexed
+    in full, its index holding only digits and white space, `/N` pairs of them;
+  - every `obj` in the bytes of the file, stream data included, other than in
+    `endobj`, ends a plain header (digits, white space, digits, white space,
+    `obj`) with a number up to 8388607 that is not this one; `obj` written with
+    a `#xx` escape is a doubt too;
+  - no stream's extent was guessed for want of a right `/Length`.
+
+  It is therefore rare by design: an ICC profile stream has an `/N` and no index,
+  so a file that embeds one gets `ErrUnreadable`. Some writers leave such
+  entries, often at offset 0.
 - Not covered and not reported: values written directly in a trailer (a direct
   `/Root` or `/Info` is in no object), definitions replaced by an incremental
   update, freed objects, objects no entry names in a file that was not rebuilt,
@@ -1592,6 +1604,9 @@ for _, s := range srcs {
   budget's `Charge` hook hears about as much again. A refusal, or an object
   stream of which nothing can be decoded, is an error and nothing is returned. A
   caller that never asks pays nothing.
+- What a file's updates replaced is not kept by `Open`: `ObjectSources` reads the
+  cross-reference sections again for it, on a third account, and returns that
+  account's refusal for a file with too many to keep.
 
 ## Install
 

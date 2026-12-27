@@ -34,8 +34,8 @@ var (
 	// after its value. The document reads null where it cannot read the value.
 	ErrUnreadable = errors.New("reader: the object cannot be read")
 	// ErrNoDefinition: a cross-reference entry leads to no readable object, and
-	// the file defines that number nowhere: no "N G obj" header in it and no
-	// object stream in it names it. It does not wrap [ErrUnreadable], and a
+	// nothing in the file could define that number: see
+	// [Document.ObjectSources]. It does not wrap [ErrUnreadable], and a
 	// caller that only needs what the file defines may ignore it, and only it.
 	ErrNoDefinition = errors.New("reader: the entry points at nothing and the file defines no such object")
 	// ErrNotUsed: another definition of this number, or none, is the one the
@@ -61,8 +61,9 @@ var (
 // Reported, with an Err:
 //
 //   - a cross-reference entry in use whose object cannot be read, in whole or
-//     after its value ([ErrUnreadable]), or, when the file defines that number
-//     nowhere, [ErrNoDefinition] in its place;
+//     after its value ([ErrUnreadable]), or, for an entry that points at no byte
+//     of the file and a number nothing in it could define, [ErrNoDefinition] in
+//     its place;
 //   - every definition of a number that an object stream lists more than once,
 //     other than the one read ([ErrNotUsed]);
 //   - an object an object stream holds that no cross-reference section puts
@@ -84,10 +85,26 @@ var (
 //     objects read whose header the scan cannot number, or has a comment sign
 //     before it on its line.
 //
-// [ErrNoDefinition] is given when the file has no "N G obj" header for the
-// number and no object stream in it names it. Some writers leave such entries,
-// often at offset 0. Where the file cannot be searched well enough to say so,
-// the report stays [ErrUnreadable].
+// [ErrNoDefinition] is given only when all of this holds; at any doubt the
+// report stays [ErrUnreadable]:
+//
+//   - the entry's place is offset 0, or past the end of the file. An entry that
+//     points at bytes of the file never gets it, whatever those bytes are, nor
+//     does one that puts its object in an object stream;
+//   - no stream of the file could be an object stream defining the number.
+//     Every stream that says it is one, or has an /N or a /First, is read and
+//     indexed in full, its index holding only digits and white space, /N pairs
+//     of them;
+//   - every "obj" in the bytes of the file, stream data included, other than
+//     in "endobj", ends a plain header: a number without sign, white space, a
+//     generation, white space, obj, with white space or a closing delimiter
+//     before it, a number no larger than 8388607, and not this one. obj
+//     written with a #xx escape is a doubt too;
+//   - no stream's extent was guessed for want of a right /Length.
+//
+// It is therefore rare by design: an ICC profile stream has an /N and no index,
+// so a file that embeds one gets [ErrUnreadable]. Some writers leave such
+// entries, often at offset 0.
 //
 // Not covered, and not reported: values written directly in a trailer, a direct
 // /Root or /Info being in no object; the definitions an incremental update
@@ -119,9 +136,24 @@ var (
 // can be decoded, is an error and nothing is returned. The lengths of the Bytes
 // are bounded in total by those accounts and the size of the file, even in a
 // file whose objects overlap.
+//
+// What a file's updates replaced is not kept by [Open]; this call reads the
+// cross-reference sections again for it, on a third account, and returns that
+// account's refusal for a file with too many to keep.
 func (d *Document) ObjectSources() ([]ObjectSource, error) {
 	if err := d.readEveryObject(); err != nil {
 		return nil, err
+	}
+
+	// What entries lost to others was not kept while the file was opened.
+	if d.passed && !d.repaired {
+		again, err := d.replacedEntries()
+		if err != nil {
+			return nil, err
+		}
+		listed, shadowed := d.listed, d.shadowed
+		defer func() { d.listed, d.shadowed = listed, shadowed }()
+		d.listed, d.shadowed = again.listed, again.shadowed
 	}
 
 	// The second reading has its own account and structure count, and its own
@@ -205,6 +237,32 @@ func (d *Document) ObjectSources() ([]ObjectSource, error) {
 		return cmp.Or(cmp.Compare(a.Ref.Num, b.Ref.Num), cmp.Compare(rank(a), rank(b)))
 	})
 	return out.all, nil
+}
+
+// replacedEntries reads the cross-reference sections again, keeping what lost to
+// another entry. It does so on an account of its own, of the size of the
+// document's, so what a hostile file can make it keep is bounded and Open is no
+// stricter for it.
+func (d *Document) replacedEntries() (*Document, error) {
+	again := &Document{
+		buf:     d.buf,
+		xref:    map[int]xrefEntry{},
+		cache:   map[int]Object{},
+		loading: map[int]bool{},
+		objStms: map[int]map[int]Object{},
+		budget:  d.budget,
+		noting:  true,
+	}
+	//budgetgate:ok one reading of the sections per ObjectSources call, the same ceiling as the document's own
+	again.acct = newParseMeter(d.allowance(d.budget), d.budget.Charge)
+	err := again.loadXref()
+	if again.xrefErr != nil {
+		err = again.xrefErr
+	}
+	if err == nil {
+		err = again.acct.flush()
+	}
+	return again, err
 }
 
 // rank puts the definition the document reads before the reports on its number.

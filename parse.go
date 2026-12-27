@@ -48,6 +48,9 @@ type parseMeter struct {
 	// refusal leaves it at zero; a test reads it to tell a check that was made
 	// from one the account's own memory made harmless.
 	asked int
+	// guessed is set when a stream's data was found by searching for endstream,
+	// its /Length being absent or wrong.
+	guessed bool
 }
 
 // errParsedOverBudget is one value, not one per refusal: a scanner that steps
@@ -297,6 +300,7 @@ func (p *parser) readStream(d Dict, kwPos int) (Object, error) {
 		return nil, &SyntaxError{kwPos, "unterminated stream"}
 	}
 	end := start + j
+	p.lex.m.guessed = true
 	p.lex.pos = end + len("endstream")
 	// The end-of-line that precedes endstream belongs to the file, not to the
 	// stream's data.

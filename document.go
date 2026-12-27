@@ -47,6 +47,8 @@ type Document struct {
 	linkPending   bool                // a section was named and has not been read
 	links         []Dict              // the section dictionaries, while the chain is followed
 	xrefErr       error               // the account's refusal while entries were being recorded
+	noting        bool                // keep what loses to another entry, for ObjectSources
+	passed        bool                // an entry lost to another and was not kept
 	content       contentMemo         // the last large content stream decoded, for pages that share it
 	childRefsMemo map[int][]Ref       // partition: the references each object names directly
 	pictures      map[pictureKey]bool // pictures already decoded at the discount in this scope; a repeat is charged in full

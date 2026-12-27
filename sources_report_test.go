@@ -161,7 +161,9 @@ func TestObjectSourcesReportsAnEntryTheRebuildLoses(t *testing.T) {
 	d.xref[7] = xrefEntry{kind: 'o', strmNum: 9}
 	d.xref[6] = xrefEntry{kind: 'f'}
 	_, reports := split(t, d)
-	wantMarks(t, reports, "7 D stm", "8 D")
+	// Neither is surely undefined: 7 has no place in the file, and the place of
+	// 8 holds bytes.
+	wantMarks(t, reports, "7 U stm", "8 U")
 	if len(reports) == 2 && (reports[0].Bytes != nil || !bytes.HasPrefix(reports[1].Bytes, []byte("9 0 obj"))) {
 		t.Errorf("bytes %q and %q", reports[0].Bytes, reports[1].Bytes)
 	}
@@ -269,7 +271,7 @@ func TestObjectSourcesReportsAContainerThatDisagrees(t *testing.T) {
 	d.xref[8] = d.xref[1]
 	d.xref[7] = xrefEntry{kind: 'o', strmNum: 3}
 	_, reports := split(t, d)
-	wantMarks(t, reports, "7 D stm", "8 U", "8 N stm")
+	wantMarks(t, reports, "7 U stm", "8 U", "8 N stm")
 
 	// The same, where an older section did have it there: an update.
 	d = stmFile(t, 1, "8 0 ", "(old) ")
@@ -670,7 +672,7 @@ func TestObjectSourcesTellsWhatIsDefinedNowhere(t *testing.T) {
 		{"a header with a comment in it", "8 %c\n0 obj (SECRET) endobj", "8 U"},
 		{"a header behind a comment ending in a number", "8 %5\n0 obj (SECRET) endobj", "8 U"},
 		{"a header with no generation", "8 -1 obj (SECRET) endobj", "8 U"},
-		{"obj as a word inside an object", "3 0 obj (an obj here) endobj", "8 D"},
+		{"obj as a word inside an object", "3 0 obj (an obj here) endobj", "8 U"},
 		{"an object stream nothing names", stm(3, objStm, pair), "8 U"},
 		{"an object stream that was replaced", stm(3, objStm, pair) + "\n3 0 obj (new) endobj", "8 U"},
 		{"an object stream that lists another", stm(3, objStm, "7 0 (SECRET)"), "8 D"},
@@ -685,7 +687,8 @@ func TestObjectSourcesTellsWhatIsDefinedNowhere(t *testing.T) {
 		{"half a pair", stm(3, "/Type /ObjStm /N 1 /First 2", pair), "8 U"},
 		{"an index that does not lex", stm(3, "/Type /ObjStm /N 1 /First 4", ")))) (SECRET)"), "8 U"},
 		{"a filter nobody has", stm(3, objStm+" /Filter /Nope", pair), "8 U"},
-		{"a stream of another type", stm(3, "/Type /Other /N 1 /First 4", pair), "8 D"},
+		{"a stream of another type with an index", stm(3, "/Type /Other /N 1 /First 4", pair), "8 U"},
+		{"a stream of another type with none", stm(3, "/Type /Other", pair), "8 D"},
 		{"a stream of no type that is no object stream", stm(3, "", pair), "8 D"},
 		{"a stream with no end", "3 0 obj\n<< /Length 4 >>\nstream\n8 0 (SECRET)", "8 U"},
 		{"an object that cannot be read", "3 0 obj << /Z 5-3 >> endobj", "8 D"},
