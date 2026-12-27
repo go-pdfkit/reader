@@ -363,6 +363,38 @@ func TestObjectSourcesReportsCrossReferencesItCannotReadInFull(t *testing.T) {
 	}
 }
 
+// Numbers past what an int holds wrap below zero: no entry is kept for them.
+func TestObjectSourcesReportsNumbersThatWrap(t *testing.T) {
+	_, reports := split(t, opened(t, replaceAll(onePage(), "trailer", fmt.Sprintf("%d 2\n0000000000 00000 f \n0000000000 00000 f \ntrailer", math.MaxInt))))
+	wantMarks(t, reports, "0 X")
+
+	// A stream's subsection, of which every row is carried.
+	for first, want := range map[int]bool{math.MaxInt: true, math.MaxInt - 1: false} {
+		d := &Document{}
+		d.noteDeclared([]int{first, 2}, 2)
+		if d.xrefShort != want {
+			t.Errorf("/Index [%d 2]: short %v, want %v", first, d.xrefShort, want)
+		}
+	}
+}
+
+// The text of a report names the offset, so offset 0 can be told apart.
+func TestObjectSourcesSaysOffsetZero(t *testing.T) {
+	b := newBuilder()
+	b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+	b.obj(9, "(nine)")
+	b.offsets[8] = 0
+	_, reports := split(t, opened(t, b.table("/Root 1 0 R")))
+	wantMarks(t, reports, "8 U")
+	if len(reports) == 1 && !strings.HasSuffix(reports[0].Err.Error(), "offset 0") {
+		t.Errorf("err %v", reports[0].Err)
+	}
+	if got := unreadableAt(8, xrefEntry{kind: 'n'}).Err.Error(); !strings.HasSuffix(got, "offset 0") {
+		t.Errorf("err %v", got)
+	}
+}
+
 // A number too wide for this platform is an entry nobody can follow.
 func TestObjectSourcesReportsAnEntryTooWideToHold(t *testing.T) {
 	defer func(c int64) { intCeiling = c }(intCeiling)

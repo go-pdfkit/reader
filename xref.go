@@ -126,7 +126,6 @@ func (d *Document) mergeTrailer(tr Dict) {
 // setEntry records an entry unless a newer section already defined the object.
 func (d *Document) setEntry(num int, e xrefEntry) {
 	if num < 0 {
-		d.xrefShort = true
 		return
 	}
 	e.sec = d.sec
@@ -210,6 +209,7 @@ func (d *Document) readXrefTable(l *lexer) (Dict, error) {
 		if err != nil {
 			return nil, err
 		}
+		d.noteSubsection(start, count)
 		for i := 0; i < count; i++ {
 			if err := d.readXrefTableEntry(p, start+i); err != nil {
 				return nil, err
@@ -274,13 +274,13 @@ func (d *Document) readXrefStream(s *Stream) (Dict, error) {
 	if row == 0 {
 		return nil, fmt.Errorf("reader: the cross-reference stream's /W entries are all zero")
 	}
+	d.noteDeclared(index, len(data)/row)
 	pos := 0
 	for i := 0; i+1 < len(index); i += 2 {
 		for k := 0; k < index[i+1]; k++ {
 			if pos+row > len(data) {
 				// A section that claims more rows than it carries still
 				// contributes the rows it does carry.
-				d.xrefShort = true
 				return s.Dict, nil
 			}
 			f1 := xrefField(data[pos:], widths[0], 1)
@@ -291,6 +291,27 @@ func (d *Document) readXrefStream(s *Stream) (Dict, error) {
 		}
 	}
 	return s.Dict, nil
+}
+
+// noteDeclared notes what a cross-reference stream's /Index declares that will
+// not become entries: more rows than the carried ones it has, or numbers
+// nothing can be kept for.
+func (d *Document) noteDeclared(index []int, carried int) {
+	for i := 0; i+1 < len(index); i += 2 {
+		d.noteSubsection(index[i], index[i+1])
+		if index[i+1] > carried {
+			d.xrefShort = true
+		}
+		carried -= index[i+1]
+	}
+}
+
+// noteSubsection notes a subsection that numbers objects below zero, or past
+// what an int holds: [Document.setEntry] keeps no entry for those.
+func (d *Document) noteSubsection(first, count int) {
+	if count > 0 && min(first, first+count-1) < 0 {
+		d.xrefShort = true
+	}
 }
 
 // storeXrefStreamEntry turns one decoded row into an entry.

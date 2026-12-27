@@ -1566,6 +1566,9 @@ for _, s := range srcs {
   one); after a rebuild, every other object header outside the objects read, and
   every entry of the discarded table not found again; object streams and
   cross-reference information that cannot be read in full.
+- An entry in use at offset 0, which some writers leave for an object they did
+  not write, is reported like any other; the text of its `Err` gives
+  "offset 0".
 - Not covered and not reported: definitions replaced by an incremental update,
   freed objects, objects no entry names in a file that was not rebuilt, text
   between objects, stream data, and bytes of an object stream its index does not

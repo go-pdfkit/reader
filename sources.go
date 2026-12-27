@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -70,6 +71,10 @@ var (
 //     in full ([ErrObjectStream]), and cross-reference information that cannot
 //     be read in full ([ErrCrossReference]).
 //
+// An entry in use at offset 0, which some writers leave for an object they did
+// not write, is reported like any other; the text of its Err gives the offset,
+// "offset 0".
+//
 // Not covered, and not reported: the definitions an incremental update replaced,
 // which are legitimate and not returned; freed objects; in a file that was not
 // rebuilt, objects no cross-reference entry names; text between objects, after
@@ -129,7 +134,7 @@ func (d *Document) ObjectSources() ([]ObjectSource, error) {
 			if ok {
 				out.add(src)
 			} else {
-				out.addAt(src, e.offset)
+				out.addAt(unreadableAt(num, e), e.offset)
 			}
 			// Every object stream is looked into, whether or not an entry
 			// points into it.
@@ -246,6 +251,7 @@ func (d *Document) rebuiltAway(out *sourceList) {
 			src.InObjectStream = true
 			out.add(src)
 		} else {
+			src.Err = fmt.Errorf("%w: the rebuild found no object for its entry at offset %d", ErrUnreadable, e.offset)
 			out.addAt(src, e.offset)
 		}
 	}
@@ -288,24 +294,27 @@ func (d *Document) readEveryObject() error {
 	return nil
 }
 
-// fileSource finds the bytes of object num, written in the file at off. ok is
-// false when the object cannot be read there, in whole or in part; the source
-// then says why, and has no bytes yet.
-func (d *Document) fileSource(num int, off int64) (ObjectSource, bool, error) {
-	lost := ObjectSource{Ref: Ref{Num: num, Gen: d.xref[num].gen}}
-	unreadable := func(why error) (ObjectSource, bool, error) {
-		lost.Err = fmt.Errorf("%w: %w", ErrUnreadable, why)
-		return lost, false, nil
+// unreadableAt reports the entry e, at whose offset object num cannot be read.
+// Its bytes are bounded later.
+func unreadableAt(num int, e xrefEntry) ObjectSource {
+	return ObjectSource{
+		Ref: Ref{Num: num, Gen: e.gen},
+		Err: fmt.Errorf("%w: no object can be read whole at offset %d", ErrUnreadable, e.offset),
 	}
+}
+
+// fileSource finds the bytes of object num, written in the file at off. ok is
+// false when the document has no object there that it can read whole.
+func (d *Document) fileSource(num int, off int64) (ObjectSource, bool, error) {
 	if off < 0 || off >= int64(len(d.buf)) {
-		return unreadable(fmt.Errorf("its offset %d is outside the file", off))
+		return ObjectSource{}, false, nil
 	}
 	_, null := d.cache[num].(Null)
 	// A header inside an object already read is that object's text: the
 	// document did not parse it, and parsing it here would read the same bytes
 	// once per header.
 	if null && d.repaired && d.insideRead(int(off)) {
-		return unreadable(errors.New("its header is inside another object"))
+		return ObjectSource{}, false, nil
 	}
 	b := d.buf[off:]
 	p := &parser{lex: newLexer(b, 0, d.acct)}
@@ -314,12 +323,13 @@ func (d *Document) fileSource(num int, off int64) (ObjectSource, bool, error) {
 	errKw := p.expectKeyword("obj")
 	var value Object = Null{}
 	var errValue error
-	end, whole := 0, true
+	end := 0
+	var stopped error
 	if errNum == nil && errGen == nil && errKw == nil {
 		if p.accept("endobj") {
 			end = p.lex.pos
 		} else if value, errValue = p.parseObject(); errValue == nil {
-			end, whole = objectEnd(&p.lex)
+			end = objectEnd(&p.lex, &stopped)
 		}
 	}
 	if err := d.acct.refused; err != nil {
@@ -329,35 +339,45 @@ func (d *Document) fileSource(num int, off int64) (ObjectSource, bool, error) {
 	// as null while the text holds something else is one it could not read: a
 	// stream with no end, say, or a header inside another object.
 	if end == 0 || got != num || (null && value != Object(Null{})) {
-		return unreadable(cmp.Or(errNum, errGen, errKw, errValue, errors.New("its offset holds something else")))
+		return ObjectSource{}, false, nil
 	}
-	lost.Ref.Gen = gen
-	if !whole {
-		return unreadable(errors.New("what follows its value cannot be read"))
+	// objectEnd says where the text stops, not that it stops well.
+	if stopped != nil || headless(b, end) {
+		return ObjectSource{}, false, nil
 	}
 	return ObjectSource{Ref: Ref{Num: num, Gen: gen}, Bytes: b[:end:end]}, true, nil
 }
 
 // objectEnd reads on from the end of an object's value to where its text ends:
-// after endobj or stream, or before the next object header. It is false when
-// something stops the reading first.
-func objectEnd(l *lexer) (int, bool) {
+// after endobj or stream, before the next obj, or where nothing more can be
+// read. stopped is left holding why, when it is something other than the end.
+func objectEnd(l *lexer, stopped *error) int {
 	for {
 		t, err := l.next()
+		*stopped = err
 		if err != nil || t.kind == tokEOF {
-			return l.pos, err == nil
+			return l.pos
 		}
 		if t.kind != tokKeyword {
 			continue
 		}
 		switch string(t.text) {
 		case "endobj", "stream":
-			return l.pos, true
+			return l.pos
 		case "obj":
-			_, ok := headerBefore(l.buf, t.pos)
-			return t.pos, ok
+			return t.pos
 		}
 	}
+}
+
+// headless reports whether an obj keyword at at has no "N G" before it, so
+// heads no object and ends none.
+func headless(b []byte, at int) bool {
+	if !bytes.HasPrefix(b[at:], []byte("obj")) {
+		return false
+	}
+	_, ok := headerBefore(b, at)
+	return !ok
 }
 
 // An objStmPair is one "number offset" of an object stream's index, the offset
