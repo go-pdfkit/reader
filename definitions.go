@@ -64,9 +64,13 @@ func (d *Document) definedNumbers() (defined map[int]bool, sure bool) {
 	defined = map[int]bool{}
 	read, seen, percent, eol, stream := 0, 0, -1, -1, -1
 	for i := 0; ; {
+		// Looked at here so that every way round the loop passes it.
+		if d.acct.guessed {
+			return nil, false
+		}
 		j := bytes.Index(b[i:], obj)
 		if j < 0 {
-			return defined, !d.acct.guessed
+			return defined, true
 		}
 		at := i + j
 		i = at + 3
@@ -190,11 +194,14 @@ func (d *Document) addIndexed(s *Stream, defined map[int]bool) bool {
 	// offset.
 	typ, _ := d.Resolve(s.Dict.Get("Type"))
 	name, named := typ.(Name)
-	if named && name != "ObjStm" && !possible {
-		return true
-	}
-	if !named && !possible {
-		return true
+	// Only a stream with neither /N nor /First can be set aside.
+	if !possible {
+		if named && name != "ObjStm" {
+			return true
+		}
+		if !named && (s.Dict.Get("N") == Object(Null{}) || s.Dict.Get("First") == Object(Null{})) {
+			return true
+		}
 	}
 	o, _ := d.Resolve(s.Dict.Get("First"))
 	first, ok := ToInt(o)
@@ -221,8 +228,11 @@ func (d *Document) addIndexed(s *Stream, defined map[int]bool) bool {
 		if err != nil {
 			return false
 		}
+		if t.kind == tokEOF && int64(i/2) != int64(count) {
+			return false
+		}
 		if t.kind == tokEOF {
-			return i%2 == 0 && int64(i/2) == int64(count)
+			return i%2 == 0
 		}
 		if t.kind != tokInteger {
 			return false
