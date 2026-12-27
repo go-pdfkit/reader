@@ -773,3 +773,13 @@ func TestObjectSourcesReportsWidthsItDoesNotRead(t *testing.T) {
 		})
 	}
 }
+
+// A /Type written as a name is the caller's to read: only what a reference
+// names is said here.
+func TestTypeByReferenceLeavesAWrittenNameToItsCaller(t *testing.T) {
+	d := &Document{}
+	src, is := d.typeByReference(7, &Stream{Dict: Dict{"Type": Name("ObjStm")}})
+	if is || src.Err != nil {
+		t.Fatalf("is = %v, err = %v; want neither", is, src.Err)
+	}
+}
