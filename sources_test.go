@@ -210,6 +210,28 @@ func TestObjectSourcesFollowsTheIndexAsGetDoes(t *testing.T) {
 	}
 }
 
+// A comment in an object stream's index does not move the objects: the offsets
+// are the ones the document's own reading of the index gives.
+func TestObjectSourcesWithACommentInTheIndex(t *testing.T) {
+	idx := "7%x y\n1 8 70 "
+	const long = "[0000000001.330000000000000000000000000000000000000 0 0 1 0 0]"
+	// The array is at offset 1, object 8 at offset 70.
+	body := "(" + long + strings.Repeat(" ", 69-len(long)) + "5"
+	d := opened(t, pbObjStmFile(t, 2, len(idx), []byte(idx+body)))
+	got := sourcesOf(t, d)
+	if !strings.HasPrefix(got[7], long) || got[8] != "5" {
+		t.Errorf("got %q and %q", got[7], got[8])
+	}
+	held, err := d.Get(Ref{Num: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, _, err := ParseObject([]byte(got[7]))
+	if err != nil || !reflect.DeepEqual(held, read) {
+		t.Errorf("the document holds %v, the bytes read %v (%v)", held, read, err)
+	}
+}
+
 // What holds no object, or is not a stream, gives its entries no bytes.
 func TestObjectSourcesOfAnEmptyObjectStream(t *testing.T) {
 	d := opened(t, xrefStreamFile())
@@ -301,6 +323,36 @@ func TestObjectSourcesReportsARefusal(t *testing.T) {
 		d.SetDecodeBudget(DecodeBudget{Charge: func(int64) error { asked++; return boom }})
 		if _, err := d.ObjectSources(); !errors.Is(err, boom) || asked != 1 {
 			t.Errorf("asked %d times: %v", asked, err)
+		}
+	})
+	// The refusal is the call's answer even when an object stream that cannot be
+	// decoded follows: that one is not reached.
+	t.Run("a refusal ends the call", func(t *testing.T) {
+		b := newBuilder()
+		b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+		b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+		b.obj(3, "["+strings.Repeat("1 ", 1<<16)+"]")
+		b.streamObj(4, "/Type /ObjStm /N 1 /First 5 /Filter /DCTDecode", []byte("10 0 (a)"))
+		d := opened(t, b.table("/Root 1 0 R"))
+		d.xref[10] = xrefEntry{kind: 'o', strmNum: 4}
+		if err := d.readEveryObject(); err != nil {
+			t.Fatal(err)
+		}
+		d.SetDecodeBudget(DecodeBudget{Charge: func(int64) error { return boom }})
+		if srcs, err := d.ObjectSources(); !errors.Is(err, boom) || srcs != nil {
+			t.Errorf("%d sources, %v", len(srcs), err)
+		}
+	})
+	// An object stream that cannot be loaded is an error, not an empty one.
+	t.Run("an object stream Get fails on", func(t *testing.T) {
+		d := opened(t, xrefStreamFile())
+		delete(d.cache, 4)
+		delete(d.objStms, 4)
+		for i := range maxLoadDepth {
+			d.loading[1000+i] = true
+		}
+		if srcs, err := d.streamSources(4, []int{1}); !errors.Is(err, ErrNestingTooDeep) || srcs != nil {
+			t.Errorf("%d sources, %v", len(srcs), err)
 		}
 	})
 	// The second reading asks the Charge hook again; its refusal is the call's,
