@@ -147,11 +147,18 @@ func TestObjectSourcesRebuildsAsTheDocumentDoes(t *testing.T) {
 // Entries the document reads nothing from have no bytes.
 func TestObjectSourcesLeavesOutWhatIsNotRead(t *testing.T) {
 	d := opened(t, onePage())
-	if _, ok, err := d.fileSource(9, -1); ok || err != nil {
-		t.Errorf("before the file: %v, %v", ok, err)
-	}
-	if _, ok, err := d.fileSource(9, int64(len(d.buf))+1); ok || err != nil {
-		t.Errorf("after the file: %v, %v", ok, err)
+	// An entry pointing outside the file is left out, not a crash.
+	for _, off := range []int64{-1, int64(len(d.buf)), int64(len(d.buf)) + 1} {
+		func() {
+			defer func() {
+				if recover() != nil {
+					t.Errorf("offset %d: the lookup crashed", off)
+				}
+			}()
+			if _, ok, err := d.fileSource(9, off); ok || err != nil {
+				t.Errorf("offset %d: %v, %v", off, ok, err)
+			}
+		}()
 	}
 	if _, ok, err := d.fileSource(9, d.xref[1].offset); ok || err != nil {
 		t.Errorf("another object's header: %v, %v", ok, err)
@@ -265,6 +272,35 @@ func TestObjectSourcesReportsARefusal(t *testing.T) {
 		d.structural = d.deliveryCeiling()
 		if _, err := d.ObjectSources(); err != nil {
 			t.Errorf("at the ceiling: %v", err)
+		}
+	})
+	// An object [Document.Get] fails on fails the call: it is not left out.
+	t.Run("an object Get fails on", func(t *testing.T) {
+		d := opened(t, onePage())
+		for i := range maxLoadDepth {
+			d.loading[1000+i] = true
+		}
+		if srcs, err := d.ObjectSources(); !errors.Is(err, ErrNestingTooDeep) || srcs != nil {
+			t.Errorf("%d sources, %v", len(srcs), err)
+		}
+	})
+	// Once refused, nothing more is read: the hook is not asked again for the
+	// object stream that follows.
+	t.Run("nothing is read after a refusal", func(t *testing.T) {
+		b := newBuilder()
+		b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+		b.obj(2, "<< /Type /Pages /Kids [] /Count 0 >>")
+		b.obj(3, "["+strings.Repeat("1 ", 1<<16)+"]")
+		b.streamObj(4, "/Type /ObjStm /N 1 /First 5", []byte("10 0 (a)"))
+		d := opened(t, b.table("/Root 1 0 R"))
+		d.xref[10] = xrefEntry{kind: 'o', strmNum: 4}
+		if err := d.readEveryObject(); err != nil {
+			t.Fatal(err)
+		}
+		asked := 0
+		d.SetDecodeBudget(DecodeBudget{Charge: func(int64) error { asked++; return boom }})
+		if _, err := d.ObjectSources(); !errors.Is(err, boom) || asked != 1 {
+			t.Errorf("asked %d times: %v", asked, err)
 		}
 	})
 	// The second reading asks the Charge hook again; its refusal is the call's,
